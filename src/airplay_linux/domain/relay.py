@@ -42,6 +42,12 @@ class RelayStartOptions:
     mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy()
     attempt_id: str | None = None
 
+    def __post_init__(self) -> None:
+        if type(self.mirror_video_policy) is not MirrorVideoPolicy:
+            raise TypeError("mirror_video_policy must be a MirrorVideoPolicy")
+        if self.attempt_id is not None and not isinstance(self.attempt_id, str):
+            raise TypeError("attempt_id must be a string or None")
+
 
 @dataclass(frozen=True, kw_only=True)
 class CredentialRequest:

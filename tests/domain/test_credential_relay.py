@@ -65,6 +65,22 @@ def test_relay_start_options_default_to_auto_policy_and_optional_attempt():
     assert capped.attempt_id == "attempt-1"
 
 
+def test_relay_start_options_rejects_non_policy_values():
+    with pytest.raises(TypeError, match="^mirror_video_policy must be a MirrorVideoPolicy$"):
+        relay.RelayStartOptions(
+            target_volume_proven=False, audio=AudioPolicy(), initial_volume=None,
+            mirror_video_policy=object(),
+        )
+
+
+def test_relay_start_options_rejects_non_string_attempt_ids():
+    with pytest.raises(TypeError, match="^attempt_id must be a string or None$"):
+        relay.RelayStartOptions(
+            target_volume_proven=False, audio=AudioPolicy(), initial_volume=None,
+            attempt_id=7,
+        )
+
+
 def request_for(**changes):
     options = relay.RelayStartOptions(
         target_volume_proven=True,
