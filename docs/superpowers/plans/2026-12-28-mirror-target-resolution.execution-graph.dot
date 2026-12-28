@@ -1,0 +1,42 @@
+digraph execution {
+  rankdir=LR;
+  subgraph cluster_mirror_resolution {
+    label="mirror-resolution";
+    "T-001" [label="Task 1: Add the Mirror policy and transient evidence domain contracts\nStandard"];
+    "T-002" [label="Task 2: Install CLI parsing and immutable manager policy composition\nAdvanced"];
+    "T-003" [label="Task 3: Migrate the transport port, fakes, and test doubles to the policy argument\nAdvanced"];
+    "T-004" [label="Task 4: Propagate the manager policy through every lifecycle acquisition\nCapable"];
+    "T-005" [label="Task 5: Add capability recognition and exact typed control mappings\nCapable"];
+    "T-006" [label="Task 6: Carry the fifth Go producer patch and its reproducible producer proof\nCapable"];
+    "T-007" [label="Task 7: Decode status and attempt-aware disconnect responses at the process boundary\nCapable"];
+    "T-008" [label="Task 8: Implement capped transport readiness and exact observation selection\nCapable"];
+    "T-009" [label="Task 9: Implement attempt-aware cleanup, acknowledgement, and idempotency\nCapable"];
+    "T-010" [label="Task 10: Join credential reporting to verified readiness and session retry authority\nCapable"];
+    "T-011" [label="Task 11: Preserve durable session bytes and exclude transient Mirror evidence\nStandard"];
+    "T-012" [label="Task 12: Add the read-only Mirror encoded-size UI projection\nAdvanced"];
+    "T-013" [label="Task 13: Complete integration coverage and user-facing documentation\nAdvanced"];
+    "T-014" [label="Task 14: Prove critical guards with disposable mutations and run final offline verification\nCapable"];
+  }
+  "T-001" -> "T-002";
+  "T-001" -> "T-003";
+  "T-002" -> "T-003";
+  "T-003" -> "T-004";
+  "T-004" -> "T-005";
+  "T-005" -> "T-006";
+  "T-005" -> "T-007";
+  "T-006" -> "T-007";
+  "T-007" -> "T-008";
+  "T-008" -> "T-009";
+  "T-004" -> "T-010";
+  "T-008" -> "T-010";
+  "T-009" -> "T-010";
+  "T-010" -> "T-011";
+  "T-010" -> "T-012";
+  "T-011" -> "T-012";
+  "T-006" -> "T-013";
+  "T-007" -> "T-013";
+  "T-010" -> "T-013";
+  "T-011" -> "T-013";
+  "T-012" -> "T-013";
+  "T-013" -> "T-014";
+}

@@ -1,0 +1,583 @@
+source_plan:
+  path: docs/superpowers/plans/2026-12-28-mirror-target-resolution.md
+  sha256: 16524b6975793c206fe8be7cfe737893a81c9c222732ee324d2f5095e5c075e3
+  commit: 1679c97a7ad66e0d7162bf5db5ffe9314ded03d0
+  task_count: 14
+schema: 1
+topic: mirror-target-resolution
+epoch: 6
+lanes:
+- id: mirror-resolution
+  task_ids:
+  - T-001
+  - T-002
+  - T-003
+  - T-004
+  - T-005
+  - T-006
+  - T-007
+  - T-008
+  - T-009
+  - T-010
+  - T-011
+  - T-012
+  - T-013
+  - T-014
+tasks:
+- id: T-001
+  plan_task: 1
+  title: Add the Mirror policy and transient evidence domain contracts
+  tier: Standard
+  lane: mirror-resolution
+  sequence: 1
+  category: domain-contracts
+  depends_on: []
+  owns: &id001
+  - src/airplay_linux/domain/resources.py
+  - src/airplay_linux/domain/operations.py
+  - src/airplay_linux/domain/records.py
+  - src/airplay_linux/domain/relay.py
+  - tests/domain/test_contracts.py
+  - tests/domain/test_credential_relay.py
+  ownership: *id001
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t1-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/domain/test_contracts.py
+    - tests/domain/test_credential_relay.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-002
+  plan_task: 2
+  title: Install CLI parsing and immutable manager policy composition
+  tier: Advanced
+  lane: mirror-resolution
+  sequence: 2
+  category: composition
+  depends_on:
+  - T-001
+  owns: &id002
+  - src/airplay_linux/app.py
+  - src/airplay_linux/runtime.py
+  - src/airplay_linux/session/engine.py
+  - tests/app/test_composition.py
+  - tests/app/test_runtime_regressions.py
+  ownership: *id002
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t2-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/app/test_composition.py
+    - tests/app/test_runtime_regressions.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-003
+  plan_task: 3
+  title: Migrate the transport port, fakes, and test doubles to the policy argument
+  tier: Advanced
+  lane: mirror-resolution
+  sequence: 3
+  category: test-infrastructure
+  depends_on:
+  - T-001
+  - T-002
+  owns: &id003
+  - src/airplay_linux/domain/ports.py
+  - src/airplay_linux/testing/adapters.py
+  - src/airplay_linux/transport/doubletake.py
+  - tests/adapter_contracts/test_transport_contract.py
+  - tests/integration/test_lifecycle_matrix.py
+  - tests/session/virtual_scenarios.py
+  - tests/session/test_virtual_review_regressions.py
+  - tests/session/test_virtual_and_resolution.py
+  - tests/session/test_reconnect.py
+  - tests/ui_acceptance/test_matrix.py
+  - tests/ui_acceptance/test_multireceiver_flow.py
+  - tests/testing/test_fakes.py
+  ownership: *id003
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t3-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/adapter_contracts/test_transport_contract.py
+    - tests/integration/test_lifecycle_matrix.py
+    - tests/session/virtual_scenarios.py
+    - tests/session/test_virtual_review_regressions.py
+    - tests/session/test_virtual_and_resolution.py
+    - tests/session/test_reconnect.py
+    - tests/ui_acceptance/test_matrix.py
+    - tests/ui_acceptance/test_multireceiver_flow.py
+    - tests/testing/test_fakes.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-004
+  plan_task: 4
+  title: Propagate the manager policy through every lifecycle acquisition
+  tier: Capable
+  lane: mirror-resolution
+  sequence: 4
+  category: acquisition-authority
+  depends_on:
+  - T-003
+  owns: &id004
+  - src/airplay_linux/session/mirror.py
+  - src/airplay_linux/session/virtual.py
+  - src/airplay_linux/session/reconnect.py
+  - tests/app/test_production_manager.py
+  - tests/app/test_runtime_regressions.py
+  - tests/session/test_reconnect.py
+  - tests/session/test_virtual_and_resolution.py
+  - tests/integration/test_lifecycle_matrix.py
+  - tests/testing/test_fakes.py
+  ownership: *id004
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t4-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/app/test_production_manager.py
+    - tests/app/test_runtime_regressions.py
+    - tests/session/test_reconnect.py
+    - tests/session/test_virtual_and_resolution.py
+    - tests/integration/test_lifecycle_matrix.py
+    - tests/testing/test_fakes.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-005
+  plan_task: 5
+  title: Add capability recognition and exact typed control mappings
+  tier: Capable
+  lane: mirror-resolution
+  sequence: 5
+  category: python-backend-policy-and-control-wire
+  depends_on:
+  - T-004
+  owns: &id005
+  - src/airplay_linux/backend/contract.py
+  - src/airplay_linux/backend/control.py
+  - tests/backend/test_contract.py
+  - tests/backend/test_control.py
+  - tests/backend/test_credential_relay.py
+  - tests/backend/target_resolution_fixture.py
+  - tests/fixtures/backend/doubletake-ctl-0.5-target-resolution-help.txt
+  - tests/fixtures/backend/doubletake-0.5-target-resolution-capabilities.txt
+  ownership: *id005
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t5-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/backend/test_contract.py
+    - tests/backend/test_control.py
+    - tests/backend/test_credential_relay.py
+    - tests/backend/target_resolution_fixture.py
+    - tests/fixtures/backend/doubletake-ctl-0.5-target-resolution-help.txt
+    - tests/fixtures/backend/doubletake-0.5-target-resolution-capabilities.txt
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-006
+  plan_task: 6
+  title: Carry the fifth Go producer patch and its reproducible producer proof
+  tier: Capable
+  lane: mirror-resolution
+  sequence: 6
+  category: go-patch-chain
+  depends_on:
+  - T-005
+  owns: &id006
+  - vendor/doubletake/0005-target-resolution.patch
+  - tests/backend/test_carried_source_patch.py
+  - tests/backend/test_carried_target_resolution_patch.py
+  - tests/backend/carried_target_resolution_proof.py
+  - tests/fixtures/backend/status-target-resolution-streaming.json
+  - tests/fixtures/backend/status-target-resolution-failure.json
+  - tests/fixtures/backend/disconnect-target-resolution-outcomes.json
+  ownership: *id006
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t6-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/backend/test_carried_source_patch.py
+    - tests/backend/test_carried_target_resolution_patch.py
+    - tests/backend/carried_target_resolution_proof.py
+    - tests/fixtures/backend/status-target-resolution-streaming.json
+    - tests/fixtures/backend/status-target-resolution-failure.json
+    - tests/fixtures/backend/disconnect-target-resolution-outcomes.json
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-007
+  plan_task: 7
+  title: Decode status and attempt-aware disconnect responses at the process boundary
+  tier: Capable
+  lane: mirror-resolution
+  sequence: 7
+  category: wire-evidence
+  depends_on:
+  - T-005
+  - T-006
+  owns: &id007
+  - src/airplay_linux/backend/contract.py
+  - src/airplay_linux/backend/control.py
+  - tests/backend/test_credential_relay.py
+  - tests/backend/test_contract.py
+  - tests/backend/test_control.py
+  - tests/fixtures/backend/status-target-resolution-mixed.json
+  - tests/fixtures/backend/disconnect-target-resolution-replies.json
+  ownership: *id007
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t7-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/backend/test_credential_relay.py
+    - tests/backend/test_contract.py
+    - tests/backend/test_control.py
+    - tests/fixtures/backend/status-target-resolution-mixed.json
+    - tests/fixtures/backend/disconnect-target-resolution-replies.json
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-008
+  plan_task: 8
+  title: Implement capped transport readiness and exact observation selection
+  tier: Capable
+  lane: mirror-resolution
+  sequence: 8
+  category: readiness-ownership
+  depends_on:
+  - T-007
+  owns: &id008
+  - src/airplay_linux/transport/doubletake.py
+  - tests/transport/test_doubletake.py
+  ownership: *id008
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t8-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/transport/test_doubletake.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-009
+  plan_task: 9
+  title: Implement attempt-aware cleanup, acknowledgement, and idempotency
+  tier: Capable
+  lane: mirror-resolution
+  sequence: 9
+  category: cleanup-ownership
+  depends_on:
+  - T-008
+  owns: &id009
+  - src/airplay_linux/transport/doubletake.py
+  - tests/transport/test_doubletake.py
+  - tests/session/test_stop_matrix.py
+  - tests/session/test_shutdown.py
+  ownership: *id009
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t9-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/transport/test_doubletake.py
+    - tests/session/test_stop_matrix.py
+    - tests/session/test_shutdown.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-010
+  plan_task: 10
+  title: Join credential reporting to verified readiness and session retry authority
+  tier: Capable
+  lane: mirror-resolution
+  sequence: 10
+  category: credential-lifecycle-/-reconnect-policy
+  depends_on:
+  - T-004
+  - T-008
+  - T-009
+  owns: &id010
+  - src/airplay_linux/domain/messages.py
+  - src/airplay_linux/session/engine.py
+  - src/airplay_linux/session/mirror.py
+  - src/airplay_linux/session/reconnect.py
+  - src/airplay_linux/session/virtual.py
+  - src/airplay_linux/session/cleanup.py
+  - tests/session/test_reconnect.py
+  - tests/session/test_mirror_and_trust.py
+  - tests/session/test_lifecycle_regressions.py
+  - tests/session/test_pairing_integration.py
+  - tests/integration/test_lifecycle_matrix.py
+  ownership: *id010
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t10-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/session/test_reconnect.py
+    - tests/session/test_mirror_and_trust.py
+    - tests/session/test_lifecycle_regressions.py
+    - tests/session/test_pairing_integration.py
+    - tests/integration/test_lifecycle_matrix.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-011
+  plan_task: 11
+  title: Preserve durable session bytes and exclude transient Mirror evidence
+  tier: Standard
+  lane: mirror-resolution
+  sequence: 11
+  category: persistence-boundary
+  depends_on:
+  - T-010
+  owns: &id011
+  - src/airplay_linux/session/persistence.py
+  - src/airplay_linux/storage/codecs.py
+  - tests/storage/test_atomic_records.py
+  - tests/storage/test_repositories.py
+  - tests/storage/test_secret_boundaries.py
+  ownership: *id011
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t11-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/storage/test_atomic_records.py
+    - tests/storage/test_repositories.py
+    - tests/storage/test_secret_boundaries.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-012
+  plan_task: 12
+  title: Add the read-only Mirror encoded-size UI projection
+  tier: Advanced
+  lane: mirror-resolution
+  sequence: 12
+  category: qt-rendering
+  depends_on:
+  - T-010
+  - T-011
+  owns: &id012
+  - src/airplay_linux/ui/state.py
+  - src/airplay_linux/ui/presenter.py
+  - src/airplay_linux/ui/window.py
+  - tests/ui/test_state_projection.py
+  - tests/ui/test_presenter.py
+  - tests/ui/test_dashboard_widgets.py
+  ownership: *id012
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t12-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/ui/test_state_projection.py
+    - tests/ui/test_presenter.py
+    - tests/ui/test_dashboard_widgets.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-013
+  plan_task: 13
+  title: Complete integration coverage and user-facing documentation
+  tier: Advanced
+  lane: mirror-resolution
+  sequence: 13
+  category: documentation-/-provenance
+  depends_on:
+  - T-006
+  - T-007
+  - T-010
+  - T-011
+  - T-012
+  owns: &id013
+  - README.md
+  - docs/operations.md
+  - docs/backend-compatibility.md
+  - docs/backend-fork.md
+  - tests/session/test_lifecycle_regressions.py
+  - tests/ui_acceptance/test_multireceiver_flow.py
+  - tests/ui_acceptance/test_matrix.py
+  - tests/integration/test_lifecycle_matrix.py
+  - tests/backend/test_carried_source_patch.py
+  - tests/backend/test_contract.py
+  - tests/backend/test_control.py
+  ownership: *id013
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t13-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/session/test_lifecycle_regressions.py
+    - tests/ui_acceptance/test_multireceiver_flow.py
+    - tests/ui_acceptance/test_matrix.py
+    - tests/integration/test_lifecycle_matrix.py
+    - tests/backend/test_carried_source_patch.py
+    - tests/backend/test_contract.py
+    - tests/backend/test_control.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
+- id: T-014
+  plan_task: 14
+  title: Prove critical guards with disposable mutations and run final offline verification
+  tier: Capable
+  lane: mirror-resolution
+  sequence: 14
+  category: final-verification
+  depends_on:
+  - T-013
+  owns: &id014
+  - tests/acceptance/test_mirror_target_resolution_mutations.py
+  - tests/backend/test_carried_source_patch.py
+  - tests/session/test_reconnect.py
+  - tests/transport/test_doubletake.py
+  - tests/backend/test_contract.py
+  - tests/backend/test_control.py
+  - tests/backend/test_carried_target_resolution_patch.py
+  - tests/session/test_lifecycle_regressions.py
+  - tests/storage/test_atomic_records.py
+  - tests/ui/test_presenter.py
+  ownership: *id014
+  exclusive_resources:
+  - /tmp/ap-mirror-resolution-t14-pass
+  produces: []
+  consumes: []
+  interfaces:
+    produces: []
+    consumes: []
+  validation:
+  - argv:
+    - /data/home/henry-arch/.venvs/airplay-linux/bin/python
+    - -m
+    - pytest
+    - tests/acceptance/test_mirror_target_resolution_mutations.py
+    - tests/backend/test_carried_source_patch.py
+    - tests/session/test_reconnect.py
+    - tests/transport/test_doubletake.py
+    - tests/backend/test_contract.py
+    - tests/backend/test_control.py
+    - tests/backend/test_carried_target_resolution_patch.py
+    - tests/session/test_lifecycle_regressions.py
+    - tests/storage/test_atomic_records.py
+    - tests/ui/test_presenter.py
+    - -m
+    - not live_backend and not live_kde and not live_hardware
+    cwd: .
+    timeout_seconds: 900
