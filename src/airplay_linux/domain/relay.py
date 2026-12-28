@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from .identity import _validate_generation
+from .resources import MirrorVideoPolicy
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -38,6 +39,8 @@ class RelayStartOptions:
     target_volume_proven: bool
     audio: AudioPolicy | None
     initial_volume: VolumeLevel | None
+    mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy()
+    attempt_id: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

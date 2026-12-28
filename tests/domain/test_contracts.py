@@ -37,6 +37,7 @@ from airplay_linux.domain.resources import (
     Err,
     ErrorCode,
     IntentStage,
+    MirrorVideoPolicy,
     Mode,
     Ok,
     PhysicalMonitorSource,
@@ -237,6 +238,80 @@ def test_size_rejects_invalid_dimensions(dimension, bad):
 def test_size_accepts_boundary_dimensions():
     assert Size(width=1, height=16384).height == 16384
     assert Size(width=16384, height=1).width == 16384
+
+
+def test_mirror_video_policy_is_frozen_auto_by_default():
+    policy = MirrorVideoPolicy()
+    assert policy == MirrorVideoPolicy(max_size=None)
+    assert hash(policy) == hash(MirrorVideoPolicy())
+    assert policy.max_size is None
+    with pytest.raises(FrozenInstanceError):
+        policy.max_size = Size(width=1920, height=1080)
+
+
+@pytest.mark.parametrize("bad", [True, False, (1920, 1080), "1920x1080", object()])
+def test_mirror_video_policy_rejects_non_size_values(bad):
+    with pytest.raises(TypeError, match="mirror maximum must be a Size or None"):
+        MirrorVideoPolicy(max_size=bad)
+
+
+@pytest.mark.parametrize("size", [
+    Size(width=2, height=2),
+    Size(width=16384, height=16384),
+])
+def test_mirror_video_policy_accepts_even_edges(size):
+    assert MirrorVideoPolicy(max_size=size).max_size == size
+
+
+@pytest.mark.parametrize("size", [
+    Size(width=3, height=1080),
+    Size(width=1920, height=5),
+])
+def test_mirror_video_policy_rejects_odd_dimensions(size):
+    with pytest.raises(ValueError, match="mirror maximum dimensions must be even"):
+        MirrorVideoPolicy(max_size=size)
+
+
+@pytest.mark.parametrize(("width", "height", "admitted"), [
+    (2, 2, True),
+    (16384, 16384, True),
+    (3, 1080, False),
+    (1920, 5, False),
+    (1, 1080, False),
+    (0, 1080, False),
+    (16385, 1080, False),
+])
+def test_mirror_video_policy_requires_even_bounded_size(width, height, admitted):
+    if width == 0 or width > 16384:
+        with pytest.raises(ValueError):
+            Size(width=width, height=height)
+        return
+    size = Size(width=width, height=height)
+    if admitted:
+        assert MirrorVideoPolicy(max_size=size).max_size == size
+    else:
+        with pytest.raises(ValueError, match="mirror maximum dimensions must be even"):
+            MirrorVideoPolicy(max_size=size)
+
+
+def test_mirror_video_evidence_types_validate_without_changing_virtual_types():
+    base = SessionSnapshot.idle(RECEIVER)
+    assert base.mirror_video_size is None
+    assert replace(base, mirror_video_size=Size(width=1920, height=1080)).mirror_video_size == Size(width=1920, height=1080)
+    handle = StreamHandle(
+        receiver_id=RECEIVER, endpoint_generation=1, endpoint_fingerprint="fp",
+        backend_stream_id="stream", daemon_instance_uuid=InstanceId(UUID(int=1)),
+        lease_id=LeaseId(UUID(int=2)), start_operation_id=OperationId(UUID(int=3)),
+        video_size=Size(width=1280, height=720),
+    )
+    assert handle.video_size == Size(width=1280, height=720)
+    with pytest.raises(ValueError):
+        replace(base, mirror_video_size=Size(width=1279, height=720))
+    assert Size(width=1279, height=720).width == 1279
+    from airplay_linux.domain.relay import RelayStartOptions
+    assert RelayStartOptions(
+        target_volume_proven=False, audio=AudioPolicy(), initial_volume=None,
+    ).mirror_video_policy == MirrorVideoPolicy()
 
 
 def test_contract_dataclasses_are_frozen_and_keyword_only():

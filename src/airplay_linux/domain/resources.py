@@ -183,6 +183,28 @@ class Size:
 
 
 @dataclass(frozen=True, kw_only=True)
+class MirrorVideoPolicy:
+    max_size: Size | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_size is not None and type(self.max_size) is not Size:
+            raise TypeError("mirror maximum must be a Size or None")
+        if self.max_size is not None and (
+            self.max_size.width % 2 or self.max_size.height % 2
+        ):
+            raise ValueError("mirror maximum dimensions must be even")
+
+
+def _validate_mirror_size(name: str, value: object) -> None:
+    if value is None:
+        return
+    if type(value) is not Size:
+        raise TypeError(f"{name} must be a Size or None")
+    if value.width % 2 or value.height % 2:
+        raise ValueError(f"{name} dimensions must be even")
+
+
+@dataclass(frozen=True, kw_only=True)
 class PhysicalMonitorSource:
     connector: str
     portal_restore_token: str | None

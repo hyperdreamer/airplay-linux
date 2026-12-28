@@ -17,6 +17,7 @@ from .resources import (
     SessionPhase,
     TransportState,
     TrustState,
+    _validate_mirror_size,
 )
 
 if TYPE_CHECKING:
@@ -329,6 +330,7 @@ class SessionSnapshot:
     ownership_uuid: OwnerId | None = None
     resolution: ResolutionDecision | None = None
     observed_resolution: Size | None = None
+    mirror_video_size: Size | None = None
     accepted_resolution: Size | None = None
     audio_policy: AudioPolicy = AudioPolicy()
     muted: bool = False
@@ -356,6 +358,7 @@ class SessionSnapshot:
         _validate_generation("session_generation", self.session_generation)
         _validate_generation("trust_generation", self.trust_generation)
         _validate_generation("reconnect_attempt", self.reconnect_attempt)
+        _validate_mirror_size("mirror video size", self.mirror_video_size)
         _validate_optional_volume("remembered volume", self.remembered_volume, minimum=1)
         _validate_optional_volume("effective volume", self.effective_volume, minimum=0)
         _validate_optional_volume("last audible volume", self.last_audible_volume, minimum=1)

@@ -31,7 +31,9 @@ from airplay_linux.domain.operations import (
     PairingResult,
     SensitiveText,
 )
-from airplay_linux.domain.resources import AudioPolicy, Diagnostic, Err, Ok, VolumeLevel
+from airplay_linux.domain.resources import (
+    AudioPolicy, Diagnostic, Err, MirrorVideoPolicy, Ok, Size, VolumeLevel,
+)
 from airplay_linux.testing.builders import target
 
 TARGET = target("a")
@@ -46,6 +48,21 @@ CANARY = "relay-sensitive-canary-7d22"
 def require(module, name):
     assert hasattr(module, name), f"missing domain contract {module.__name__}.{name}"
     return getattr(module, name)
+
+
+def test_relay_start_options_default_to_auto_policy_and_optional_attempt():
+    options = relay.RelayStartOptions(
+        target_volume_proven=False, audio=AudioPolicy(), initial_volume=None,
+    )
+    assert options.mirror_video_policy == MirrorVideoPolicy()
+    assert options.attempt_id is None
+    capped = relay.RelayStartOptions(
+        target_volume_proven=False, audio=AudioPolicy(), initial_volume=None,
+        mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+        attempt_id="attempt-1",
+    )
+    assert capped.mirror_video_policy.max_size == Size(width=1920, height=1080)
+    assert capped.attempt_id == "attempt-1"
 
 
 def request_for(**changes):

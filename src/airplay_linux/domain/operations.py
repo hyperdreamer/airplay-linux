@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, NewType
 from uuid import UUID
 
 from .identity import _validate_generation
+from .resources import Size, _validate_mirror_size
 
 if TYPE_CHECKING:
     from .records import OriginalDaemonIdentity
@@ -119,10 +120,12 @@ class StreamHandle:
     daemon_instance_uuid: InstanceId
     lease_id: LeaseId
     start_operation_id: OperationId
+    video_size: Size | None = None
     source_connector: str | None = None
 
     def __post_init__(self) -> None:
         _validate_generation("endpoint_generation", self.endpoint_generation)
+        _validate_mirror_size("video size", self.video_size)
         if self.source_connector is not None and (
             type(self.source_connector) is not str or not self.source_connector
         ):
