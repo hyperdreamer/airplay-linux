@@ -731,6 +731,8 @@ class CredentialControl:
                 return Err(error=diagnostic(ErrorCode.unsupported_operation))
             self.destination = destination
             self.attempt_id = payload.attempt_id
+            self.state = "pin_required"
+            self.current_status = None
             return Ok(value=AckReply(
                 operation="connect", target=destination.canonical_host, state="pin_required",
             ))
@@ -1786,6 +1788,72 @@ async def test_capped_credential_connected_waits_for_verified_ready(tmp_path):
     assert state.stream.video_size == Size(width=1280, height=720)
     assert state.mirror_video_size == Size(width=1280, height=720)
     assert (await submit).accepted
+
+
+@pytest.mark.asyncio
+async def test_capped_credential_oversize_attempt_allows_a_later_success(tmp_path):
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    manager = h.rig.manager
+    initial = manager.snapshot(h.destination.receiver_id)
+    first_attempt = str(initial.operation_id)
+    h.control.set_status(status_for_streaming(
+        h.destination, attempt_id=first_attempt, video_width=2048, video_height=1200,
+    ))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=initial.receiver_id,
+        challenge_id=initial.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("oversize-terminal-attempt"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    await advance_credential_observation(h.rig)
+
+    refused = manager.snapshot(initial.receiver_id)
+    assert refused.last_error.code is ErrorCode.unsupported_mode
+    assert refused.stream is None and refused.mirror_video_size is None
+    assert refused.next_retry_at is None
+    assert h.coordinator.markers[0].state == "retired"
+
+    destination_b = target("b", address="192.0.2.20")
+    h.rig.discovery.add_target(destination_b)
+    h.control.current_status = None
+    h.control.reply = Deferred()
+    await manager.dispatch(Start(
+        receiver_id=destination_b.receiver_id,
+        request=StartRequest(
+            mode=Mode.MIRROR,
+            source=physical(),
+            audio=AudioPolicy(enabled=False),
+        ),
+    ))
+    await settle_resources(h.rig)
+    next_attempt = manager.snapshot(destination_b.receiver_id)
+    assert next_attempt.credential_prompt is not None
+    assert next_attempt.operation_id != initial.operation_id
+    h.control.set_status(status_for_streaming(
+        destination_b,
+        attempt_id=str(next_attempt.operation_id),
+        video_width=1280,
+        video_height=720,
+    ))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=next_attempt.receiver_id,
+        challenge_id=next_attempt.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("later-valid-attempt"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    await advance_credential_observation(h.rig)
+
+    succeeded = manager.snapshot(destination_b.receiver_id)
+    assert succeeded.credential_prompt.report == "connected"
+    assert succeeded.mirror_video_size == Size(width=1280, height=720)
+    assert succeeded.stream.start_operation_id == next_attempt.operation_id
+    assert h.control.attempt_id == str(next_attempt.operation_id)
+    await manager.dispatch(Stop(receiver_id=destination_b.receiver_id))
+    await settle_resources(h.rig)
 
 
 @pytest.mark.asyncio

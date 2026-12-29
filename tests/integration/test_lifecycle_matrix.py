@@ -19,7 +19,7 @@ from airplay_linux.diagnostics.activity import ActivityLog
 from airplay_linux.domain.messages import (
     Cancel, ChangeResolution, ChooseResolution, ConfirmSwitch, DisplayEvent,
     EmptyPayload, KeepCleanup, ModePayload, Pair, RecreateAccepted, Retry,
-    RetryCleanup, Start, Stop, TransportEvent, TransportEventKind,
+    RetryCleanup, Start, StartVideoOnly, Stop, TransportEvent, TransportEventKind,
 )
 from airplay_linux.domain.operations import InstanceId, StreamHandle
 from airplay_linux.domain.records import DaemonRecord
@@ -187,7 +187,14 @@ def daemon_record(number):
 async def app_factory(tmp_path):
     applications = []
 
-    async def build(*, transport=None, configure=None, start=True, directory=None):
+    async def build(
+        *,
+        transport=None,
+        configure=None,
+        start=True,
+        directory=None,
+        mirror_video_policy=MirrorVideoPolicy(),
+    ):
         rig = SessionRig()
         # SessionRig supplies ports, never a second active authority.
         for subscription in rig.manager._subscriptions:
@@ -205,7 +212,7 @@ async def app_factory(tmp_path):
         root = directory or tmp_path / str(len(applications))
         built = await build_runtime(RuntimeConfig(state_root=root / "state",
                                                   runtime_root=root / "runtime", live=False,
-                                                  mirror_video_policy=rig.deps.mirror_video_policy),
+                                                  mirror_video_policy=mirror_video_policy),
                                     {"deps": rig.deps})
         assert isinstance(built, Ok), built
         app = Application(built.value, rig)
@@ -518,12 +525,21 @@ async def test_mirror_policy_survives_composed_lifecycle_continuations(app_facto
             return handle
 
     def configure(rig):
-        rig.deps = replace(rig.deps, mirror_video_policy=policy)
+        rig.audio.queue_result("check", Err(error=diagnostic(ErrorCode.audio_denied)))
 
-    app = await app_factory(transport=SizedTransport(), configure=configure)
-    first = await app.start(Mode.MIRROR)
+    app = await app_factory(
+        transport=SizedTransport(),
+        configure=configure,
+        mirror_video_policy=policy,
+    )
+    pending = await app.start(Mode.MIRROR, audio=True)
+    assert pending.phase is SessionPhase.AudioDecisionRequired
+    assert len(app.journal.calls("audio_probe.check")) == 1
+    await app.send(StartVideoOnly(receiver_id=pending.receiver_id))
+    first = app.state()
     assert first.mirror_video_size == SMALL
     assert app.runtime.deps.mirror_video_policy is policy
+
     app.transport.emit(event(app, TransportEventKind.network_lost))
     await app.settle()
     assert app.state().mirror_video_size is None
@@ -561,10 +577,14 @@ async def test_mirror_policy_survives_composed_lifecycle_continuations(app_facto
     )))
     assert app.state().mirror_video_size is None
     assert app.state().observed_resolution == SMALL
-    await app.send(ConfirmSwitch(receiver_id=first.receiver_id, confirmed=True, request=request(Mode.MIRROR)))
+    await app.send(ConfirmSwitch(
+        receiver_id=first.receiver_id,
+        confirmed=True,
+        request=request(Mode.MIRROR, destination=target(endpoint_generation=2)),
+    ))
     assert app.state().mirror_video_size == SMALL
+
     calls = app.journal.calls("transport.start_stream")
-    assert len(calls) == 8
     assert [call["mirror_video_policy"] for call in calls] == [
         expected, expected, expected, expected, expected,
         {"max_size": None}, {"max_size": None}, expected,

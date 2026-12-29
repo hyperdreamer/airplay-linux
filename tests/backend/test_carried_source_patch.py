@@ -21,16 +21,28 @@ EXPECTED_PATCHES = {
     "0002-status-report-selected-source.patch": "0927e2d24abf63f413441a3a291c545288eb09e7b3dca102d3f328bb4b764dc7",
     "0003-capability-tokens.patch": "482e7ec85940b35381686730ae248b491065bfc66d28ec449b62717e0d803567",
     "0004-target-volume.patch": "d5d3359c93fcaf408e7495053de029194c47c193b5e1bf1a33d2466eafaae5c5",
+    "0005-target-resolution.patch": "b1b64ffd75cbc8d752841b5788b567f32c99b70857bf538ed29c7ed202c93912",
 }
+LEGACY_PATCH_NAMES = (
+    "0001-capture-report-selected-source.patch",
+    "0002-status-report-selected-source.patch",
+    "0003-capability-tokens.patch",
+    "0004-target-volume.patch",
+)
 
 
 def patch_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def assert_legacy_patch_hashes() -> None:
+def assert_patch_hashes() -> None:
     for name, digest in EXPECTED_PATCHES.items():
         assert patch_sha256(PATCHES / name) == digest, name
+
+
+def assert_legacy_patch_hashes() -> None:
+    for name in LEGACY_PATCH_NAMES:
+        assert patch_sha256(PATCHES / name) == EXPECTED_PATCHES[name], name
 
 
 def test_carried_patch_chain_is_parseable() -> None:
@@ -47,7 +59,7 @@ def test_carried_patch_chain_is_parseable() -> None:
 
 
 def test_target_resolution_patch_executes_carried_contract() -> None:
-    assert_legacy_patch_hashes()
+    assert_patch_hashes()
     patch = PATCHES / "0005-target-resolution.patch"
     assert patch.is_file(), "target-resolution producer patch is required"
 
@@ -71,7 +83,7 @@ def test_target_resolution_patch_executes_carried_contract() -> None:
         "already_retired", "attempt_mismatch", "lost_reply_newer_attempt",
         "changed_fitted_key", "status_actual_size", "disconnect_outcomes", "cleanup_timeout_retry",
     }
-    assert_legacy_patch_hashes()
+    assert_patch_hashes()
 
 
 def test_complete_token_requires_complete_producer(tmp_path) -> None:

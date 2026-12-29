@@ -37,6 +37,41 @@ desktop, and a usable Secret Service. Virtual mode additionally requires `krfb-v
 and its ownership association verifier. Availability must be observed on the intended host;
 the offline suite supplies controlled boundaries and proves no current host readiness.
 
+## Mirror resolution limits
+
+`--mirror-max-resolution WIDTHxHEIGHT` sets one application-instance policy for Mirror. Omission
+selects automatic sizing. A supplied `auto` value is invalid, and each maximum dimension must be
+even and between 2 and 16384 inclusive. Restart the application to change the policy. Virtual
+acquisitions explicitly use automatic sizing, and Mirror observations do not change Virtual
+resolution authority.
+
+Three dimensions carry different evidence. Source geometry comes from the selected portal source
+and compositor match. Effective capture size is the backend-fitted canvas selected under the
+maximum. Encoded size is measured from the running stream and can differ from the fitted canvas.
+The Mirror readout shows verified encoded size and uses `Unknown` until it is available. The
+readout is transient session state.
+
+A capped Start requires independently recognized `target_resolution` support before connect is
+dispatched. The backend fits the candidate while preserving its aspect ratio, rounds fitted
+width and height down to even dimensions, and refuses an invalid or sub-2-pixel result. Automatic
+sizing preserves the candidate. Refresh, codec fallback and credential continuation keep the same
+cap and Start operation ID.
+
+Readiness requires a current `streaming` status row for the exact target and Start operation ID,
+with encoded dimensions inside both limits. Missing dimensions do not establish readiness. An
+oversize result or `resolution_unsupported` failure is terminal and reports the `unsupported_mode`
+diagnostic. The application does not schedule an automatic retry for that maximum.
+
+Capped cleanup sends an attempt-aware disconnect with the original Start ID, including after a
+credential continuation. A later Stop ID does not replace it. Cleanup settles only on a completion
+reply correlated to that target and attempt. The accepted outcomes are `active_stopped`,
+`failure_acknowledged` and `already_retired`. Process-lifetime completion evidence makes a lost
+reply retryable while a newer attempt is active at the same target. `attempt_mismatch` leaves the
+cleanup obligation unresolved. Use **Retry cleanup** to retry the original attempt-aware cleanup.
+
+Historical target-absence cleanup remains the auto and legacy path. Resolution-capable cleanup
+uses the exact attempt completion reply.
+
 ## Credential relay during Mirror
 
 During an operator-started Mirror, the application can show a PIN or password prompt only for the
@@ -50,6 +85,11 @@ are checked through Start, dispatch, status observation and cleanup. The applica
 that a later device at the same address is the same physical receiver. A complete command reply is
 not a streaming result. A target absent after submission or still non-streaming at the observation
 deadline produces `The target was not observed streaming.` without diagnosing the cause.
+
+For capped Mirror, credential acknowledgement and a `streaming` status are not enough to publish
+success. The row must match the original target and Start ID, and its encoded dimensions must fit
+the configured maximum. The credential prompt remains pending until that verified-ready observation
+settles.
 
 A command that does not produce a complete decoded reply, including service shutdown, has an unknown
 outcome. The application reports `No complete command reply was received; the outcome is unknown.`

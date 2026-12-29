@@ -31,7 +31,9 @@ from airplay_linux.domain.identity import ReceiverId, ReceiverTarget
 from airplay_linux.domain.messages import (
     ConfirmSwitch,
     CredentialRequestPayload,
+    FailurePayload,
     RetryCleanup,
+    Start,
     SubmitPairing,
     Stop,
     TransportEvent,
@@ -50,11 +52,14 @@ from airplay_linux.domain.records import (
 )
 from airplay_linux.domain.relay import CredentialRequest, NoReply, RelayStartOptions, Submitted
 from airplay_linux.domain.resources import (
+    AudioPolicy,
     Err,
     ErrorCode,
     MirrorVideoPolicy,
     Mode,
     Ok,
+    Size,
+    StartRequest,
     TransportState,
     TrustState,
     VirtualOutputSource,
@@ -66,7 +71,7 @@ from airplay_linux.session.testing import SessionRig
 from airplay_linux.storage import AtomicFiles
 from airplay_linux.storage.repositories import JsonCredentialRecoveryMarkerStore
 from airplay_linux.testing.adapters import Deferred
-from airplay_linux.testing.builders import target
+from airplay_linux.testing.builders import physical, target
 from airplay_linux.transport.doubletake import CONTROL_TIMEOUT, DoubleTakeTransport
 from airplay_linux.ui.state import Action
 
@@ -1095,6 +1100,55 @@ async def test_virtual_display_start_cannot_open_a_credential_prompt(
 
 
 # --------------------------------------------------------------------- two sessions
+
+
+async def test_capped_mirror_observation_and_refusal_are_receiver_local(
+    build: Callable[..., Any],
+) -> None:
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    transport = AcceptanceTransport(ready=True, video_sizes={
+        a(): Size(width=1280, height=720),
+        b(): Size(width=960, height=540),
+    })
+    app = await build(transport=transport, mirror_video_policy=policy)
+    app.discover("a")
+    app.discover("b", address="192.0.2.20")
+    await app.settle()
+
+    for receiver in (a(), b()):
+        await app.dispatchem(Start(
+            receiver_id=receiver,
+            request=StartRequest(
+                mode=Mode.MIRROR,
+                source=physical(),
+                audio=AudioPolicy(enabled=False),
+            ),
+        ))
+
+    assert app.state("a").mirror_video_size == Size(width=1280, height=720)
+    assert app.state("b").mirror_video_size == Size(width=960, height=540)
+
+    state_b = app.state("b")
+    assert isinstance(state_b.stream, StreamHandle)
+    failure = app.transport_event(
+        TransportEventKind.failed,
+        "b",
+        FailurePayload(diagnostic=diagnostic(ErrorCode.unsupported_mode)),
+    )
+    transport.emit(failure)
+    await app.settle()
+
+    assert transport.streams.get(app.state("a").stream.lease_id) == app.state("a").stream
+    assert state_b.stream.lease_id not in transport.streams
+    assert app.state("b").last_error.code is ErrorCode.unsupported_mode
+    assert app.state("b").mirror_video_size is None
+    app.select("a")
+    await app.settle()
+    assert app.widget("mirrorVideoSizeLabel").text() == "1280 × 720"
+    app.select("b")
+    await app.settle()
+    assert app.widget("mirrorVideoSizeLabel").text() == "Unknown"
+    assert app.error
 
 
 async def test_two_receivers_render_their_own_rows_and_receive_their_own_commands(
