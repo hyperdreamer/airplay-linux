@@ -1008,3 +1008,38 @@ def test_resolution_credential_runner_preserves_post_reply_authority_failure(
     assert result.dispatch_state == "acknowledged"
     assert result.error.code is ErrorCode.ownership_mismatch
     assert result.reply_at is not None and result.reply_accepted is False
+
+
+@pytest.mark.parametrize("malformed_ok", [
+    pytest.param(None, id="null"),
+    pytest.param(0, id="integer"),
+    pytest.param("false", id="string"),
+    pytest.param([], id="array"),
+    pytest.param({}, id="object"),
+])
+def test_resolution_credential_runner_keeps_malformed_fixed_negative_ok_uncertain(
+    resolution_profile, malformed_ok,
+):
+    process = _CredentialRecordingProcess(CommandOutput(
+        exit_code=1,
+        stdout=json.dumps({
+            "ok": malformed_ok,
+            "code": "invalid_input",
+            "error": "stale_start_options",
+        }).encode(),
+        stderr=b"",
+    ))
+    control = PublishedDoubletakeControl(
+        process, resolution_profile, record=object(), authority=_RelayAuthority(),
+    )
+    result = asyncio.run(control.submit_credential(
+        target(), CredentialPayload(
+            value=SensitiveText("credential-malformed-ok-canary"),
+            max_resolution=Size(width=1920, height=1080), attempt_id=ATTEMPT,
+        ), SimpleNamespace(), dispatch_fence=lambda: Ok(value=None),
+    ))
+
+    assert isinstance(result, CredentialDispatchFailure)
+    assert result.dispatch_state == "uncertain"
+    assert result.reason == "malformed_reply"
+    assert "credential-malformed-ok-canary" not in repr(result)

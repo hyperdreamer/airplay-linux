@@ -300,6 +300,13 @@ class BackendStream:
             value = getattr(self, name)
             if value is not None and type(value) is not Size:
                 raise TypeError(f"stream {name} must be a Size or None")
+        if self.video_size is not None:
+            for name in ("width", "height"):
+                value = getattr(self.video_size, name)
+                if type(value) is not int:
+                    raise TypeError(f"stream video_size {name} must be an integer")
+                if not 2 <= value <= 16384 or value % 2:
+                    raise ValueError("stream video_size dimensions must be even and between 2 and 16384")
         if self.volume is not None:
             if type(self.volume) is not int:
                 raise TypeError("stream volume must be an integer or None")
@@ -333,6 +340,8 @@ class ResolutionFailure:
             raise TypeError("resolution failure target must be a non-empty string")
         if not _is_valid_attempt_id(self.attempt_id):
             raise ValueError("resolution failure attempt_id has invalid format")
+        if type(self.code) is not str:
+            raise TypeError("resolution failure code must be a string")
         if self.code != "resolution_unsupported":
             raise ValueError("unknown resolution failure code")
 
@@ -769,7 +778,7 @@ def _decode_resolution_failures(data: dict[str, Any]) -> tuple[ResolutionFailure
             return None
         if not _is_valid_attempt_id(attempt_id):
             return None
-        if code != "resolution_unsupported":
+        if type(code) is not str or code != "resolution_unsupported":
             return None
         key = (target, attempt_id, code)
         if key in seen:

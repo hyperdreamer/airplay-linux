@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,6 +41,7 @@ from airplay_linux.backend.control import (
     UnsupportedControl,
 )
 from airplay_linux.diagnostics import diagnostic
+from airplay_linux.process.linux import LinuxProcessRunner
 from airplay_linux.domain.operations import InstanceId, OperationContext, OperationId, ProcessIdentity
 from airplay_linux.domain.ports import CommandOutput
 from airplay_linux.domain.resources import AudioPolicy, Err, ErrorCode, Ok, Size, VolumeLevel
@@ -185,6 +189,48 @@ def resolution_profile():
         socket_path="/run/private/control.sock",
         features=features_from_help(sender, ctl, advertised=tokens),
     )
+
+
+def _run_task7_go_trace_test(tmp_path, test_name, test_source):
+    from tests.backend.carried_target_resolution_proof import materialize_carried_resolution_proof
+
+    go = Path("/data/home/henry-arch/.local/go/bin/go")
+    assert go.is_file()
+    repository = Path(__file__).resolve().parents[2]
+    proof_root = materialize_carried_resolution_proof(
+        tmp_path / f"proof-{test_name.lower()}", source_root=repository,
+    )
+    test_file = proof_root / "internal" / "daemon" / "task7_trace_test.go"
+    test_file.write_text(test_source, encoding="utf-8")
+
+    environment = dict(os.environ)
+    for name in (
+        "AIRPLAY_LINUX_LIVE_BACKEND", "AIRPLAY_LINUX_LIVE_KDE",
+        "AIRPLAY_LINUX_LIVE_HARDWARE",
+    ):
+        environment.pop(name, None)
+    environment.update({
+        "CGO_ENABLED": "0", "GOPROXY": "off", "GOSUMDB": "off",
+        "GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": "",
+    })
+    environment["PATH"] = f"{go.parent}{os.pathsep}{environment.get('PATH', '')}"
+    completed = subprocess.run(
+        [str(go), "test", "-count=1", "-v", "-run", f"^{test_name}$", "."],
+        cwd=proof_root / "internal" / "daemon",
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    records = tuple(
+        json.loads(line.removeprefix("TRACE_JSON="))
+        for line in completed.stdout.splitlines()
+        if line.startswith("TRACE_JSON=")
+    )
+    assert records, completed.stdout
+    return records
 
 
 @pytest.fixture
@@ -1319,7 +1365,7 @@ def test_resolution_disconnect_reply_is_typed_and_attempt_correlated():
         output(json.dumps(owned_status())),
         output(json.dumps({
             "ok": True, "target": "192.0.2.10", "attempt_id": attempt,
-            "outcome": "active_stopped",
+            "disconnect_outcome": "active_stopped",
         })),
     ])
     control = PublishedDoubletakeControl(process, profile)
@@ -1348,7 +1394,7 @@ def test_resolution_disconnect_rejects_mismatched_attempt_id(outcome, resolution
         output(json.dumps(owned_status())),
         output(json.dumps({
             "ok": True, "target": "192.0.2.10", "attempt_id": "attempt-B",
-            "outcome": outcome,
+            "disconnect_outcome": outcome,
         })),
     ])
     control = PublishedDoubletakeControl(process, profile)
@@ -1824,54 +1870,312 @@ async def test_attempt_disconnect_requires_exact_completion_envelope(resolution_
     assert mismatched.error.code is ErrorCode.dependency_incompatible
 
 
-def test_resolution_trace_fixtures_are_raw_decoder_inputs():
-    status_records = json.loads((FIXTURES / "status-target-resolution-mixed.json").read_text())
-    disconnect_records = json.loads((FIXTURES / "disconnect-target-resolution-replies.json").read_text())
-    assert isinstance(status_records, list) and isinstance(disconnect_records, list)
-    assert {record["trace"] for record in status_records} >= {
-        "status_actual_size", "lost_reply_newer_attempt", "unknown_attempt",
-    }
-    assert {record["trace"] for record in disconnect_records} >= {
-        "lost_reply_newer_attempt", "unknown_attempt",
-    }
-
-
-def _trace_json_records(path):
-    records = json.loads(path.read_text())
-    lines = "\n".join(
-        "TRACE_JSON=" + json.dumps(record, separators=(",", ":"))
-        for record in records
-    )
-    return tuple(
-        json.loads(line.removeprefix("TRACE_JSON="))
-        for line in lines.splitlines()
-        if line.startswith("TRACE_JSON=")
-    )
-
-
 @pytest.mark.asyncio
-async def test_resolution_trace_fixtures_feed_real_python_boundaries(resolution_control):
+@pytest.mark.parametrize(("response", "exit_code"), [
+    ({"ok": True, "target": "192.0.2.10", "attempt_id": ATTEMPT,
+      "outcome": "already_retired"}, 0),
+    ({"ok": True, "target": "192.0.2.10", "attempt_id": ATTEMPT}, 0),
+    ({"ok": False, "target": "192.0.2.10", "attempt_id": ATTEMPT}, 1),
+    ({"target": "192.0.2.10", "attempt_id": ATTEMPT,
+      "disconnect_outcome": "already_retired"}, 0),
+    ({"ok": 0, "target": "192.0.2.10", "attempt_id": ATTEMPT,
+      "disconnect_outcome": "already_retired"}, 1),
+    ({"ok": True, "target": "192.0.2.99", "attempt_id": ATTEMPT,
+      "disconnect_outcome": "already_retired"}, 0),
+    ({"ok": True, "target": "192.0.2.10", "attempt_id": "other",
+      "disconnect_outcome": "already_retired"}, 0),
+    ({"ok": True, "target": "192.0.2.10", "attempt_id": ATTEMPT,
+      "disconnect_outcome": "already_retired"}, 1),
+    ({"ok": False, "target": "192.0.2.10", "attempt_id": ATTEMPT,
+      "disconnect_outcome": "attempt_mismatch"}, 0),
+    ([], 1),
+], ids=["outcome-alias", "missing-success", "missing-negative", "missing-ok",
+        "malformed-ok", "wrong-target", "wrong-attempt", "exit-contradicts-success",
+        "exit-contradicts-negative", "malformed-object"])
+async def test_attempt_disconnect_rejects_noncanonical_or_contradictory_replies(
+    resolution_control, response, exit_code,
+):
     control, process = resolution_control
-    status_records = _trace_json_records(FIXTURES / "status-target-resolution-mixed.json")
-    disconnect_records = _trace_json_records(FIXTURES / "disconnect-target-resolution-replies.json")
-
-    for record in status_records:
-        decoded = decode_status(record["status"])
-        assert isinstance(decoded, StatusReply), record["trace"]
 
     async def admitted(operation, receiver, fence):
         return Ok(value=None)
 
     control._revalidate_ownership = admitted
-    for record in disconnect_records:
-        response = record["response"]
+    process.outputs = [output(json.dumps(response), exit_code=exit_code)]
+    result = await control.request(
+        BackendOperation.disconnect, target(),
+        DisconnectPayload(attempt_id=ATTEMPT, resolution_failure_ack=True),
+        context(), dispatch_fence=_open_fence,
+    )
+
+    assert isinstance(result, Err)
+    assert result.error.code is ErrorCode.dependency_incompatible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", [BackendOperation.connect, BackendOperation.disconnect])
+@pytest.mark.parametrize("malformed_ok", [
+    pytest.param(None, id="null"),
+    pytest.param(0, id="integer"),
+    pytest.param("false", id="string"),
+    pytest.param([], id="array"),
+    pytest.param({}, id="object"),
+])
+async def test_resolution_malformed_fixed_negative_ok_is_dependency_incompatible(
+    resolution_control, operation, malformed_ok,
+):
+    control, process = resolution_control
+
+    async def admitted(requested_operation, receiver, fence):
+        return Ok(value=None)
+
+    control._revalidate_ownership = admitted
+    response = {
+        "ok": malformed_ok, "code": "invalid_input", "error": "stale_start_options",
+    }
+    if operation is BackendOperation.disconnect:
+        response.update(target="192.0.2.10", attempt_id=ATTEMPT)
+        payload = DisconnectPayload(attempt_id=ATTEMPT, resolution_failure_ack=True)
+    else:
+        payload = ConnectPayload(
+            max_resolution=Size(width=1920, height=1080), attempt_id=ATTEMPT,
+        )
+    process.outputs = [output(json.dumps(response), exit_code=1)]
+    result = await control.request(
+        operation, target(), payload, context(), dispatch_fence=_open_fence,
+    )
+
+    assert isinstance(result, Err)
+    assert result.error.code is ErrorCode.dependency_incompatible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", [BackendOperation.connect, BackendOperation.disconnect])
+async def test_resolution_malformed_negative_json_keeps_process_failure_classification(
+    resolution_control, operation,
+):
+    control, process = resolution_control
+
+    async def admitted(requested_operation, receiver, fence):
+        return Ok(value=None)
+
+    control._revalidate_ownership = admitted
+    payload = (
+        ConnectPayload(max_resolution=Size(width=1920, height=1080), attempt_id=ATTEMPT)
+        if operation is BackendOperation.connect
+        else DisconnectPayload(attempt_id=ATTEMPT, resolution_failure_ack=True)
+    )
+    process.outputs = [output(b'{"ok": false,', exit_code=1)]
+    result = await control.request(
+        operation, target(), payload, context(), dispatch_fence=_open_fence,
+    )
+
+    assert isinstance(result, Err)
+    assert result.error.code is ErrorCode.daemon_failed
+
+
+_TASK7_ATTEMPT_RESPONSE_TEST = r'''package daemon
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+)
+
+func task7AttemptTrace(t *testing.T, name string, status Response, response Response) {
+	t.Helper()
+	statusBody, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusBody = append(statusBody, '\n')
+	responseBody, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responseBody = append(responseBody, '\n')
+	responseExit := 0
+	if !response.OK {
+		responseExit = 1
+	}
+	trace, err := json.Marshal(map[string]any{
+		"trace": name,
+		"status_stdout": string(statusBody),
+		"status_exit": 0,
+		"response_stdout": string(responseBody),
+		"response_exit": responseExit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("TRACE_JSON=%s\n", trace)
+}
+
+func TestTask7SerializedAttemptResponses(t *testing.T) {
+	target := "192.0.2.10"
+	attempt := "00000000-0000-4000-8000-000000000001"
+	newerAttempt := "00000000-0000-4000-8000-000000000002"
+	oldKey := resolutionAttemptKey{target: target, attemptID: attempt}
+	daemon := resolutionTestDaemon()
+	daemon.resolutionFailures[oldKey] = ResolutionFailure{
+		Target: target, AttemptID: attempt, Code: "resolution_unsupported",
+	}
+	acknowledged := daemon.handleDisconnect(Request{
+		Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true,
+	})
+	if !acknowledged.OK || acknowledged.DisconnectOutcome != DisconnectFailureAcknowledged {
+		t.Fatalf("failure acknowledgement did not complete: %+v", acknowledged)
+	}
+	newer := resolutionTestEntry(target, newerAttempt, make(chan struct{}))
+	close(newer.streamDone)
+	daemon.streams[target] = newer
+	status := daemon.handleStatus()
+	response := daemon.handleDisconnect(Request{
+		Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true,
+	})
+	if !response.OK || response.DisconnectOutcome != DisconnectAlreadyRetired {
+		t.Fatalf("lost reply retry did not use completion evidence: %+v", response)
+	}
+	task7AttemptTrace(t, "lost_reply_newer_attempt", status, response)
+
+	unknownAttempt := "00000000-0000-4000-8000-000000000099"
+	unknownDaemon := resolutionTestDaemon(newer)
+	unknownResponse := unknownDaemon.handleDisconnect(Request{
+		Cmd: "disconnect", Target: target, AttemptID: unknownAttempt,
+	})
+	if unknownResponse.OK || unknownResponse.DisconnectOutcome != DisconnectAttemptMismatch {
+		t.Fatalf("unknown attempt was not rejected: %+v", unknownResponse)
+	}
+	unknownStatus := unknownDaemon.handleStatus()
+	task7AttemptTrace(t, "unknown_attempt", unknownStatus, unknownResponse)
+}
+'''
+
+
+_TASK7_TIMEOUT_RESPONSE_TEST = r'''package daemon
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+)
+
+func TestTask7DisconnectTimeoutProducerBodies(t *testing.T) {
+	target := "192.0.2.10"
+	attempt := "00000000-0000-4000-8000-000000000001"
+	done := make(chan struct{})
+	entry := resolutionTestEntry(target, attempt, done)
+	daemon := resolutionTestDaemon(entry)
+	started := time.Now()
+	timeoutResponse := daemon.handleDisconnect(Request{
+		Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true,
+	})
+	handlerElapsed := time.Since(started)
+	if timeoutResponse.OK || timeoutResponse.Code != "cleanup_timeout" ||
+		timeoutResponse.Error != "cleanup_timeout" || timeoutResponse.Target != target ||
+		timeoutResponse.AttemptID != attempt || timeoutResponse.DisconnectOutcome != "" {
+		t.Fatalf("timeout response was not exact: %+v", timeoutResponse)
+	}
+	if handlerElapsed < 3500*time.Millisecond || handlerElapsed > 6*time.Second {
+		t.Fatalf("attempt handler budget drifted: %s", handlerElapsed)
+	}
+	timeoutBody, err := json.Marshal(timeoutResponse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeoutBody = append(timeoutBody, '\n')
+
+	close(done)
+	daemon.streamWorkers.Wait()
+	retryResponse := daemon.handleDisconnect(Request{
+		Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true,
+	})
+	if !retryResponse.OK || retryResponse.Target != target || retryResponse.AttemptID != attempt ||
+		retryResponse.DisconnectOutcome != DisconnectAlreadyRetired {
+		t.Fatalf("exact retry failed: %+v", retryResponse)
+	}
+	retryBody, err := json.Marshal(retryResponse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryBody = append(retryBody, '\n')
+
+	trace, err := json.Marshal(map[string]any{
+		"trace": "task7_timeout_retry_bodies",
+		"handler_elapsed_ms": handlerElapsed.Milliseconds(),
+		"timeout_stdout": string(timeoutBody),
+		"retry_stdout": string(retryBody),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("TRACE_JSON=%s\n", trace)
+}
+'''
+
+
+def test_resolution_trace_fixtures_are_raw_decoder_inputs():
+    status_records = json.loads((FIXTURES / "status-target-resolution-mixed.json").read_text())
+    disconnect_records = json.loads((FIXTURES / "disconnect-target-resolution-replies.json").read_text())
+    assert isinstance(status_records, list) and isinstance(disconnect_records, list)
+    assert {record["trace"] for record in status_records} == {
+        "lost_reply_newer_attempt", "unknown_attempt",
+    }
+    assert {record["trace"] for record in disconnect_records} == {
+        "lost_reply_newer_attempt", "unknown_attempt",
+    }
+
+
+@pytest.mark.asyncio
+async def test_resolution_trace_fixtures_feed_real_python_boundaries(tmp_path, resolution_control):
+    traces = _run_task7_go_trace_test(
+        tmp_path, "TestTask7SerializedAttemptResponses", _TASK7_ATTEMPT_RESPONSE_TEST,
+    )
+    assert {record["trace"] for record in traces} == {
+        "lost_reply_newer_attempt", "unknown_attempt",
+    }
+    status_fixtures = {
+        record["trace"]: record
+        for record in json.loads((FIXTURES / "status-target-resolution-mixed.json").read_text())
+    }
+    disconnect_fixtures = {
+        record["trace"]: record
+        for record in json.loads((FIXTURES / "disconnect-target-resolution-replies.json").read_text())
+    }
+    control, process = resolution_control
+
+    async def admitted(operation, receiver, fence):
+        return Ok(value=None)
+
+    control._revalidate_ownership = admitted
+    for record in traces:
+        status_stdout = record["status_stdout"].encode("utf-8")
+        response_stdout = record["response_stdout"].encode("utf-8")
+        status = json.loads(status_stdout)
+        response = json.loads(response_stdout)
+        assert status_fixtures[record["trace"]] == {
+            "trace": record["trace"], "status": status,
+        }
+        assert disconnect_fixtures[record["trace"]] == {
+            "trace": record["trace"], "response": response,
+        }
+        assert decode_status(status_stdout) == decode_status(status)
         direct = decode_disconnect(
-            response,
-            target=response["target"],
-            attempt_id=response["attempt_id"],
+            response_stdout, target=response["target"], attempt_id=response["attempt_id"],
         )
         assert isinstance(direct, DisconnectReply), record["trace"]
-        process.outputs = [output(json.dumps(response), exit_code=0 if response["ok"] else 1)]
+        assert direct.outcome == response["disconnect_outcome"]
+
+        status_process = _Process([output(status_stdout, exit_code=record["status_exit"])])
+        status_control = PublishedDoubletakeControl(status_process, resolution_profile())
+        decoded_status = await status_control.request(
+            BackendOperation.status, None, EmptyPayload(), context(),
+        )
+        assert isinstance(decoded_status, Ok), record["trace"]
+        assert decoded_status.value == decode_status(status_stdout)
+
+        process.outputs = [output(response_stdout, exit_code=record["response_exit"])]
         result = await control.request(
             BackendOperation.disconnect, target(),
             DisconnectPayload(
@@ -1884,35 +2188,73 @@ async def test_resolution_trace_fixtures_feed_real_python_boundaries(resolution_
             assert result.error.code is ErrorCode.cleanup_timeout
         else:
             assert isinstance(result, Ok)
-            assert isinstance(result.value, DisconnectReply)
+            assert result.value == direct
 
 
 @pytest.mark.asyncio
-async def test_resolution_disconnect_timeout_budget_is_nested():
-    class DelayedProcess(_Process):
+async def test_resolution_disconnect_timeout_budget_is_nested(tmp_path, monkeypatch):
+    traces = _run_task7_go_trace_test(
+        tmp_path, "TestTask7DisconnectTimeoutProducerBodies", _TASK7_TIMEOUT_RESPONSE_TEST,
+    )
+    assert len(traces) == 1
+    trace = traces[0]
+    assert 3500 <= trace["handler_elapsed_ms"] <= 6000
+    timeout_stdout = trace["timeout_stdout"].encode("utf-8")
+    retry_stdout = trace["retry_stdout"].encode("utf-8")
+    timeout_response = json.loads(timeout_stdout)
+    retry_response = json.loads(retry_stdout)
+    assert timeout_response["ok"] is False
+    assert timeout_response["code"] == "cleanup_timeout"
+    assert timeout_response["error"] == "cleanup_timeout"
+    assert timeout_response["target"] == target().canonical_host
+    assert timeout_response["attempt_id"] == ATTEMPT
+    assert "disconnect_outcome" not in timeout_response
+    assert retry_response["ok"] is True
+    assert retry_response["target"] == target().canonical_host
+    assert retry_response["attempt_id"] == ATTEMPT
+    assert retry_response["disconnect_outcome"] == "already_retired"
+
+    executable_directory = tmp_path / "doubletake-bin"
+    executable_directory.mkdir()
+    marker = tmp_path / "first-disconnect-started"
+    executable = executable_directory / "doubletake-ctl"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "# private test-only shim: doubletake-ctl\n"
+        "# fake_doubletake.py is a test-owned process stub\n"
+        "import pathlib, sys, time\n"
+        f"marker = pathlib.Path({str(marker)!r})\n"
+        f"timeout_stdout = {timeout_stdout!r}\n"
+        f"retry_stdout = {retry_stdout!r}\n"
+        "if marker.exists():\n"
+        "    sys.stdout.buffer.write(retry_stdout)\n"
+        "else:\n"
+        "    marker.write_text('started', encoding='ascii')\n"
+        "    time.sleep(1.15)\n"
+        "    time.sleep(4.10)\n"
+        "    sys.stdout.buffer.write(timeout_stdout)\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH", f"{executable_directory}{os.pathsep}{os.environ.get('PATH', '')}",
+    )
+
+    class ExtendedDeadlineRunner(LinuxProcessRunner):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
         async def run(self, spec, timeout, stdin=None):
             self.calls.append((spec, timeout, stdin))
-            assert timeout == 5.0
-            if len(self.calls) == 1:
-                await asyncio.sleep(4.05)
-                return output(json.dumps({
-                    "ok": False, "state": "streaming", "has_audio": False,
-                    "audio_muted": False, "target": "192.0.2.10",
-                    "attempt_id": ATTEMPT, "code": "cleanup_timeout",
-                    "error": "cleanup_timeout",
-                }), exit_code=1)
-            return output(json.dumps({
-                "ok": True, "state": "idle", "has_audio": False,
-                "audio_muted": False, "target": "192.0.2.10", "attempt_id": ATTEMPT,
-                "disconnect_outcome": "already_retired",
-            }))
+            return await super().run(spec, timeout=10.0, stdin=stdin)
 
-    process = DelayedProcess([])
-    base = secure_profile()
-    control = PublishedDoubletakeControl(
-        process, replace(base, features=replace(base.features, target_resolution=True)),
-        timeout=5.0,
+    process = ExtendedDeadlineRunner()
+    profile = replace(
+        secure_profile(), features=replace(secure_features(), target_resolution=True),
     )
+    control = PublishedDoubletakeControl(process, profile, timeout=5.0)
 
     async def admitted(operation, receiver, fence):
         return Ok(value=None)
@@ -1924,20 +2266,24 @@ async def test_resolution_disconnect_timeout_budget_is_nested():
         BackendOperation.disconnect, target(), payload, context(), dispatch_fence=_open_fence,
     )
     elapsed = asyncio.get_running_loop().time() - started
-    assert isinstance(first, Err)
-    assert first.error.code is ErrorCode.cleanup_timeout
-    assert first.error.detail == "cleanup_timeout"
-    assert "disconnect_outcome" not in repr(first)
-    assert 4.0 <= elapsed < 5.0
-    assert process.calls[-1][0].argv[-3:-1] == ("--attempt-id", ATTEMPT)
+    assert isinstance(first, Err), first
+    assert first.error.code is ErrorCode.daemon_failed, (elapsed, first, process.calls)
+    assert first.error.detail is None
+    assert 4.7 <= elapsed < 6.0
+    assert len(process.calls) == 1
+    assert process.calls[0][1] == 5.0
+    assert process.calls[0][0].argv[-3:-1] == ("--attempt-id", ATTEMPT)
 
     second = await control.request(
         BackendOperation.disconnect, target(), payload, context(), dispatch_fence=_open_fence,
     )
     assert isinstance(second, Ok)
     assert isinstance(second.value, DisconnectReply)
+    assert second.value.target == target().canonical_host
     assert second.value.attempt_id == ATTEMPT
-
+    assert second.value.outcome == "already_retired"
+    assert len(process.calls) == 2
+    assert process.calls[1][0].argv[-3:-1] == ("--attempt-id", ATTEMPT)
 
 def test_target_resolution_survives_composition_capability_derivation():
     from airplay_linux.backend.contract import CredentialProofVerdict

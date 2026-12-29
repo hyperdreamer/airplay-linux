@@ -1067,13 +1067,15 @@ class PublishedDoubletakeControl:
             response = self._response_object(output)
         except Exception:
             return _credential_uncertain("malformed_reply")
-        if not isinstance(response, dict) or type(response.get("ok")) is not bool:
+        if not isinstance(response, dict):
             return _credential_uncertain("malformed_reply")
         fixed_negative = _fixed_negative_diagnostic(
             response, output.exit_code, BackendOperation.submit_pairing,
             target, payload, credential=True,
         )
         if fixed_negative is _FIXED_NEGATIVE_MALFORMED:
+            return _credential_uncertain("malformed_reply")
+        if type(response.get("ok")) is not bool:
             return _credential_uncertain("malformed_reply")
         reply_at = self._now()
         accepted = response["ok"]
@@ -1384,7 +1386,14 @@ class PublishedDoubletakeControl:
             return process_result
         output = process_result.value
         response = self._response_object(output)
-        if not isinstance(response, dict) or type(response.get("ok")) is not bool:
+        if not isinstance(response, dict):
+            if (
+                response is not None
+                and op is BackendOperation.disconnect
+                and isinstance(payload, DisconnectPayload)
+                and payload.attempt_id is not None
+            ):
+                return _err(ErrorCode.dependency_incompatible)
             return _err(
                 ErrorCode.daemon_failed
                 if output.exit_code != 0
@@ -1397,16 +1406,31 @@ class PublishedDoubletakeControl:
             return _err(ErrorCode.dependency_incompatible)
         if isinstance(fixed_negative, Diagnostic):
             return Err(error=fixed_negative)
+        if type(response.get("ok")) is not bool:
+            if (
+                op is BackendOperation.disconnect
+                and isinstance(payload, DisconnectPayload)
+                and payload.attempt_id is not None
+            ):
+                return _err(ErrorCode.dependency_incompatible)
+            return _err(
+                ErrorCode.daemon_failed
+                if output.exit_code != 0
+                else ErrorCode.dependency_incompatible
+            )
         if (
             op is BackendOperation.disconnect
             and isinstance(payload, DisconnectPayload)
             and payload.attempt_id is not None
-            and ("disconnect_outcome" in response or "outcome" in response)
         ):
+            if target is None:
+                return _err(ErrorCode.dependency_incompatible)
             expected_exit = 0 if response["ok"] else 1
             if output.exit_code != expected_exit:
                 return _err(ErrorCode.dependency_incompatible)
-            parsed = _parse_disconnect_ack(response, target, payload)
+            parsed = decode_disconnect(
+                response, target=target.canonical_host, attempt_id=payload.attempt_id,
+            )
             if isinstance(parsed, Err):
                 return parsed
             if parsed.outcome == "attempt_mismatch":
@@ -1800,17 +1824,9 @@ def _parse_disconnect_ack(
         )
     if target is None or type(value) is not dict:
         return _err(ErrorCode.dependency_incompatible)
-    typed = value
-    if "disconnect_outcome" not in typed and "outcome" in typed:
-        typed = {
-            key: item for key, item in typed.items() if key != "outcome"
-        }
-        typed["disconnect_outcome"] = value["outcome"]
-    if "disconnect_outcome" in typed:
-        return decode_disconnect(
-            typed, target=target.canonical_host, attempt_id=payload.attempt_id,
-        )
-    return _err(ErrorCode.dependency_incompatible)
+    return decode_disconnect(
+        value, target=target.canonical_host, attempt_id=payload.attempt_id,
+    )
 
 
 def _parse_ack(

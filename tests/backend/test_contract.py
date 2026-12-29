@@ -1592,3 +1592,52 @@ def test_attempt_disconnect_decoder_rejects_timeout_without_outcome():
     )
     assert isinstance(rejected, Err)
     assert rejected.error.code is ErrorCode.dependency_incompatible
+
+
+def test_backend_stream_constructor_validates_even_video_size_without_tightening_size():
+    valid = BackendStream(
+        device="TV", target="192.0.2.10", state="streaming",
+        has_audio=False, audio_muted=False,
+        video_size=Size(width=2, height=16384),
+    )
+    assert valid.video_size == Size(width=2, height=16384)
+    assert Size(width=3, height=1079) == Size(width=3, height=1079)
+
+    for invalid in (
+        Size(width=1, height=2),
+        Size(width=3, height=1080),
+        Size(width=1920, height=1079),
+    ):
+        with pytest.raises(ValueError):
+            BackendStream(
+                device="TV", target="192.0.2.10", state="streaming",
+                has_audio=False, audio_muted=False, video_size=invalid,
+            )
+
+    with pytest.raises(TypeError):
+        BackendStream(
+            device="TV", target="192.0.2.10", state="streaming",
+            has_audio=False, audio_muted=False, video_size=object(),
+        )
+
+
+def test_resolution_failure_constructor_requires_exact_closed_code():
+    failure = backend_contract.ResolutionFailure(
+        target="192.0.2.10", attempt_id="00000000-0000-4000-8000-000000000001",
+        code="resolution_unsupported",
+    )
+    assert failure.code == "resolution_unsupported"
+
+    class ResolutionCode(str):
+        pass
+
+    with pytest.raises(TypeError):
+        backend_contract.ResolutionFailure(
+            target="192.0.2.10", attempt_id="00000000-0000-4000-8000-000000000001",
+            code=ResolutionCode("resolution_unsupported"),
+        )
+    with pytest.raises(ValueError):
+        backend_contract.ResolutionFailure(
+            target="192.0.2.10", attempt_id="00000000-0000-4000-8000-000000000001",
+            code="other",
+        )
