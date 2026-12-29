@@ -74,6 +74,33 @@ _VOLUME_CTL_COMMANDS: Final[dict[str, str]] = {
     "volume": "<0-100> [target]",
     "audio": "off [target]",
 }
+_RESOLUTION_CTL_COMMANDS: Final[dict[str, str]] = {
+    **_VOLUME_CTL_COMMANDS,
+    "connect": "[target] [--audio on|off] [--volume <0-100>] [--max-resolution WIDTHxHEIGHT] [--attempt-id OPAQUE-ID] [PIN-or-password]",
+    "disconnect": "[target] [--attempt-id OPAQUE-ID] [--resolution-failure-ack]",
+}
+_RESOLUTION_CTL_SUMMARIES: Final[dict[str, str]] = {
+    "status": "Show daemon state and all active streams",
+    "discover": "Discover AirPlay devices on the network",
+    "devices": "List cached discovered devices",
+    "connect": "Start mirroring (to target IP, or first free device)",
+    "volume": "Set mirrored audio level (all streams, or only the given IP)",
+    "audio": "Close mirrored audio (all streams, or only the given IP)",
+    "pin": "Submit pairing credentials for a waiting device",
+    "disconnect": "Stop mirroring (all streams, or only the given IP)",
+    "mute": "Mute mirrored audio (all streams, or only the given IP)",
+    "unmute": "Unmute mirrored audio (all streams, or only the given IP)",
+}
+_TARGET_RESOLUTION_TOKEN: Final[str] = "target-resolution"
+_RESOLUTION_BASE_TOKENS: Final[frozenset[str]] = frozenset({
+    "capabilities-v1", "status-source", "target-volume",
+})
+_RESOLUTION_OPTIONAL_TOKENS: Final[frozenset[str]] = frozenset({
+    "status-source-complete", "target-resolution",
+})
+_RESOLUTION_ALLOWED_TOKENS: Final[frozenset[str]] = (
+    _RESOLUTION_BASE_TOKENS | _RESOLUTION_OPTIONAL_TOKENS
+)
 _PINNED_050_CONNECT_SUMMARY: Final[str] = (
     "Start mirroring (to target IP, or first free device)"
 )
@@ -135,6 +162,9 @@ class BackendFeatures:
     #: Exact complete-source recognition is installed by the source lane.
     source_reporting_complete: bool = False
     target_volume: bool = False
+
+    #: Capability evidence for the capped mirror control surface.
+    target_resolution: bool = False
 
     #: The exact pinned control table proves the target-bound credential
     #: ``connect`` form.  It is derived independently and grants nothing else:
@@ -361,7 +391,31 @@ class AckReply:
     muted: bool | None = None
 
 
-BackendReply: TypeAlias = StatusReply | DevicesReply | AckReply
+DisconnectOutcome: TypeAlias = Literal[
+    "active_stopped", "failure_acknowledged", "already_retired", "attempt_mismatch",
+]
+
+
+@dataclass(frozen=True, kw_only=True)
+class DisconnectReply:
+    """A typed acknowledgement tied to one disconnect attempt."""
+
+    target: str
+    attempt_id: str
+    outcome: DisconnectOutcome
+
+    def __post_init__(self) -> None:
+        if type(self.target) is not str or not self.target:
+            raise TypeError("disconnect target must be a non-empty string")
+        if type(self.attempt_id) is not str or not self.attempt_id:
+            raise TypeError("disconnect attempt_id must be a non-empty string")
+        if type(self.outcome) is not str or self.outcome not in {
+            "active_stopped", "failure_acknowledged", "already_retired", "attempt_mismatch",
+        }:
+            raise ValueError("invalid disconnect outcome")
+
+
+BackendReply: TypeAlias = StatusReply | DevicesReply | AckReply | DisconnectReply
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -927,6 +981,7 @@ def _credential_relay_proven(
     return verified and connect_summary == _PINNED_050_CONNECT_SUMMARY and (
         signatures == _PINNED_050_CTL_COMMANDS
         or signatures == _VOLUME_CTL_COMMANDS
+        or signatures == _RESOLUTION_CTL_COMMANDS
     )
 
 
@@ -968,15 +1023,37 @@ def features_from_help(
         and _target_scope_proven(ctl_commands.get("audio"))
     )
     source_surface = sender_flags == _PINNED_050_SOURCE_SENDER_FLAGS
-    source_tokens = {_CAPABILITY_SCHEMA_TOKEN, _STATUS_SOURCE_TOKEN} <= set(advertised)
-    target_volume = ctl_volume and source_tokens and _TARGET_VOLUME_TOKEN in advertised
+    advertised_tokens = set(advertised)
+    resolution_summaries_match = (
+        ctl_commands is not None
+        and {name: row.summary for name, row in ctl_commands.items()}
+        == _RESOLUTION_CTL_SUMMARIES
+    )
+    resolution_table = signatures == _RESOLUTION_CTL_COMMANDS
+    resolution_base_complete = _RESOLUTION_BASE_TOKENS <= advertised_tokens
+    resolution_tokens_known = advertised_tokens <= _RESOLUTION_ALLOWED_TOKENS
+    resolution_surface = (
+        resolution_table
+        and sender_flags in (_PINNED_050_SENDER_FLAGS, _PINNED_050_SOURCE_SENDER_FLAGS)
+        and connect_scope_proven
+        and resolution_summaries_match
+        and resolution_base_complete
+        and resolution_tokens_known
+    )
+    target_resolution = resolution_surface and _TARGET_RESOLUTION_TOKEN in advertised_tokens
+    source_tokens = {_CAPABILITY_SCHEMA_TOKEN, _STATUS_SOURCE_TOKEN} <= advertised_tokens
+    target_volume = (
+        (ctl_volume or resolution_surface)
+        and source_tokens
+        and _TARGET_VOLUME_TOKEN in advertised_tokens
+    )
     inconsistent = (
         (ctl_volume and not target_volume)
         or (ctl_pinned and _TARGET_VOLUME_TOKEN in advertised)
     )
     verified = (
         sender_flags in (_PINNED_050_SENDER_FLAGS, _PINNED_050_SOURCE_SENDER_FLAGS)
-        and (ctl_pinned or ctl_volume)
+        and (ctl_pinned or ctl_volume or resolution_surface)
         and not inconsistent
     )
     if source_surface and not source_tokens:
@@ -1014,12 +1091,20 @@ def features_from_help(
 
     # Exactly the pinned surface.  Enable only what each operation's own usage
     # row declares; a scope phrase in ``disconnect`` cannot prove mute semantics.
-    target_scoped = all(
+    disconnect_scope = (
+        ctl_commands.get("disconnect") is not None
+        and ctl_commands["disconnect"].arguments in {
+            "[target]", _RESOLUTION_CTL_COMMANDS["disconnect"],
+        }
+        and _target_scope_proven(ctl_commands["disconnect"])
+    )
+    mute_scope = all(
         ctl_commands.get(command) is not None
         and ctl_commands[command].arguments == "[target]"
         and _target_scope_proven(ctl_commands[command])
-        for command in ("disconnect", "mute", "unmute")
+        for command in ("mute", "unmute")
     )
+    target_scoped = disconnect_scope and mute_scope
     return BackendFeatures(
         profile=_PINNED_050_SOURCE_PROFILE if patched_surface else _PINNED_050_PROFILE,
         version=_PINNED_050_VERSION,
@@ -1040,6 +1125,7 @@ def features_from_help(
         source_reporting=patched_surface,
         source_reporting_complete=source_complete,
         target_volume=target_volume,
+        target_resolution=target_resolution,
         credential_relay=credential_relay,
     )
 
@@ -1171,6 +1257,8 @@ __all__ = [
     "CredentialProofVerdict",
     "CredentialSubmissionReply",
     "DevicesReply",
+    "DisconnectOutcome",
+    "DisconnectReply",
     "StatusReply",
     "decode_devices",
     "decode_status",

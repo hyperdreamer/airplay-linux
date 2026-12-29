@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -20,6 +21,7 @@ from airplay_linux.backend.contract import (
     CredentialDispatchFailure,
     CredentialSubmissionReply,
     DevicesReply,
+    DisconnectReply,
     StatusReply,
     decode_devices,
     decode_status,
@@ -50,8 +52,10 @@ from airplay_linux.domain.resources import (
     Diagnostic,
     Err,
     ErrorCode,
+    MirrorVideoPolicy,
     Ok,
     Result,
+    Size,
     VolumeLevel,
     NoReplyReason,
 )
@@ -59,6 +63,49 @@ from airplay_linux.domain.resources import (
 
 if TYPE_CHECKING:
     from airplay_linux.domain.records import DaemonRecord
+
+
+_ATTEMPT_ID_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def _validate_attempt_id(value: str | None, *, name: str = "attempt_id") -> None:
+    if value is None:
+        return
+    if type(value) is not str:
+        raise TypeError(f"{name} must be a string or None")
+    if _ATTEMPT_ID_RE.fullmatch(value) is None:
+        raise ValueError(f"{name} has invalid format")
+
+
+def _validate_max_resolution(value: Size | None, *, name: str = "max_resolution") -> None:
+    try:
+        MirrorVideoPolicy(max_size=value)
+    except (TypeError, ValueError) as error:
+        if type(value) is not Size and value is not None:
+            raise TypeError(f"{name} must be a Size or None") from error
+        raise ValueError(f"{name} must have even dimensions") from error
+
+
+def _validate_connect_resolution(max_resolution: Size | None, attempt_id: str | None) -> None:
+    _validate_max_resolution(max_resolution)
+    _validate_attempt_id(attempt_id)
+    if (max_resolution is None) != (attempt_id is None):
+        raise ValueError("connect max_resolution and attempt_id must be provided together")
+
+
+def _validate_credential_resolution(max_resolution: Size | None, attempt_id: str | None) -> None:
+    _validate_max_resolution(max_resolution)
+    _validate_attempt_id(attempt_id)
+    if max_resolution is not None and attempt_id is None:
+        raise ValueError("credential max_resolution requires attempt_id")
+
+
+def _validate_disconnect_resolution(attempt_id: str | None, resolution_failure_ack: bool) -> None:
+    _validate_attempt_id(attempt_id)
+    if type(resolution_failure_ack) is not bool:
+        raise TypeError("resolution_failure_ack must be a boolean")
+    if resolution_failure_ack and attempt_id is None:
+        raise ValueError("resolution_failure_ack requires attempt_id")
 
 
 class BackendOperation(StrEnum):
@@ -118,8 +165,11 @@ class ConnectPayload:
     credential: SensitiveText | str | None = field(default=None, repr=False)
     audio: AudioPolicy | None = None
     initial_volume: VolumeLevel | None = None
+    max_resolution: Size | None = None
+    attempt_id: str | None = None
 
     def __post_init__(self) -> None:
+        _validate_connect_resolution(self.max_resolution, self.attempt_id)
         if self.audio is not None and (
             type(self.audio) is not AudioPolicy or type(self.audio.enabled) is not bool
         ):
@@ -131,6 +181,17 @@ class ConnectPayload:
         source = "<present>" if self.source is not None else "None"
         credential = "<redacted>" if self.credential is not None else "None"
         return f"ConnectPayload(source={source}, credential={credential})"
+
+
+@dataclass(frozen=True, kw_only=True)
+class DisconnectPayload:
+    """Optional attempt correlation for a target-bound disconnect."""
+
+    attempt_id: str | None = None
+    resolution_failure_ack: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_disconnect_resolution(self.attempt_id, self.resolution_failure_ack)
 
 
 @dataclass(frozen=True, repr=False)
@@ -176,6 +237,11 @@ class CredentialPayload:
     value: SensitiveText | str
     audio: AudioPolicy | None = None
     initial_volume: VolumeLevel | None = None
+    max_resolution: Size | None = None
+    attempt_id: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_credential_resolution(self.max_resolution, self.attempt_id)
 
     def __repr__(self) -> str:
         return "CredentialPayload(value=<redacted>)"
@@ -228,6 +294,7 @@ class ModesPayload:
 BackendPayload: TypeAlias = (
     EmptyPayload
     | ConnectPayload
+    | DisconnectPayload
     | CredentialPayload
     | MutePayload
     | VolumePayload
@@ -395,6 +462,27 @@ def _err(code: ErrorCode, *, command: str | None = None) -> Err:
     return Err(error=_diag(code, command=command))
 
 
+def _resolution_payload_error(payload: BackendPayload) -> Err | None:
+    try:
+        if isinstance(payload, ConnectPayload):
+            _validate_connect_resolution(payload.max_resolution, payload.attempt_id)
+        elif isinstance(payload, CredentialPayload):
+            _validate_credential_resolution(payload.max_resolution, payload.attempt_id)
+        elif isinstance(payload, DisconnectPayload):
+            _validate_disconnect_resolution(payload.attempt_id, payload.resolution_failure_ack)
+    except (TypeError, ValueError):
+        return _err(ErrorCode.invalid_input)
+    return None
+
+
+def _has_resolution_options(payload: BackendPayload) -> bool:
+    if isinstance(payload, (ConnectPayload, CredentialPayload)):
+        return payload.max_resolution is not None or payload.attempt_id is not None
+    if isinstance(payload, DisconnectPayload):
+        return payload.attempt_id is not None or payload.resolution_failure_ack is True
+    return False
+
+
 def _default_features() -> BackendFeatures:
     # These are the capabilities usable through the documented v0.5 CLI.  The
     # application-owned lifecycle and trust/source gates remain deliberately off.
@@ -484,8 +572,13 @@ class PublishedDoubletakeProfile:
             return _err(ErrorCode.unsupported_operation)
         if type(self.socket_path) is not str or not self.socket_path or not self.socket_path.startswith("/") or "\x00" in self.socket_path:
             return _err(ErrorCode.stale_socket)
-        if not isinstance(payload, (EmptyPayload, ConnectPayload, CredentialPayload, MutePayload, VolumePayload, AudioGatePayload, SourcePayload, PairingPayload, ModesPayload)):
+        if not isinstance(payload, (EmptyPayload, ConnectPayload, DisconnectPayload, CredentialPayload, MutePayload, VolumePayload, AudioGatePayload, SourcePayload, PairingPayload, ModesPayload)):
             return _err(ErrorCode.invalid_input)
+        resolution_error = _resolution_payload_error(payload)
+        if resolution_error is not None:
+            return resolution_error
+        if _has_resolution_options(payload) and not self.features.target_resolution:
+            return _err(ErrorCode.unsupported_operation)
 
         target_text: str | None = None
         if target is not None:
@@ -508,8 +601,17 @@ class PublishedDoubletakeProfile:
                 return _err(ErrorCode.unsupported_operation)
             if op in {BackendOperation.mute, BackendOperation.unmute} and not isinstance(payload, (EmptyPayload, MutePayload)):
                 return _err(ErrorCode.invalid_input)
-            if op is BackendOperation.disconnect and not isinstance(payload, EmptyPayload):
-                return _err(ErrorCode.invalid_input)
+            if op is BackendOperation.disconnect:
+                if not isinstance(payload, (EmptyPayload, DisconnectPayload)):
+                    return _err(ErrorCode.invalid_input)
+                arguments = (op.value, target_text)
+                if isinstance(payload, DisconnectPayload) and payload.attempt_id is not None:
+                    arguments += ("--attempt-id", payload.attempt_id)
+                if isinstance(payload, DisconnectPayload) and payload.resolution_failure_ack:
+                    arguments += ("--resolution-failure-ack",)
+                return Ok(value=ProfileCommand(argv=(
+                    "doubletake-ctl", "-socket", self.socket_path, *arguments,
+                )))
             return Ok(value=ProfileCommand(argv=(
                 "doubletake-ctl", "-socket", self.socket_path, op.value, target_text,
             )))
@@ -552,13 +654,19 @@ class PublishedDoubletakeProfile:
                         or (payload.initial_volume is not None and payload.audio is not None and not payload.audio.enabled)
                     ):
                         return _err(ErrorCode.invalid_input)
-                    arguments = () if payload.audio is None else ("--audio", "on" if payload.audio.enabled else "off")
-                    if payload.initial_volume is not None:
-                        arguments += ("--volume", str(payload.initial_volume.value))
-                    return Ok(value=ProfileCommand(argv=(
-                        "doubletake-ctl", "-socket", self.socket_path, "connect",
-                        target_text, *arguments,
-                    )))
+                arguments = ()
+                if payload.audio is not None:
+                    arguments += ("--audio", "on" if payload.audio.enabled else "off")
+                if payload.initial_volume is not None:
+                    arguments += ("--volume", str(payload.initial_volume.value))
+                if payload.max_resolution is not None:
+                    arguments += ("--max-resolution", f"{payload.max_resolution.width}x{payload.max_resolution.height}")
+                if payload.attempt_id is not None:
+                    arguments += ("--attempt-id", payload.attempt_id)
+                return Ok(value=ProfileCommand(argv=(
+                    "doubletake-ctl", "-socket", self.socket_path, "connect",
+                    target_text, *arguments,
+                )))
             return Ok(value=ProfileCommand(argv=(
                 "doubletake-ctl", "-socket", self.socket_path, "connect", target_text,
             )))
@@ -598,6 +706,13 @@ class PublishedDoubletakeProfile:
             )
             if payload.initial_volume is not None:
                 arguments += ("--volume", str(payload.initial_volume.value))
+            if payload.max_resolution is not None:
+                arguments += (
+                    "--max-resolution",
+                    f"{payload.max_resolution.width}x{payload.max_resolution.height}",
+                )
+            if payload.attempt_id is not None:
+                arguments += ("--attempt-id", payload.attempt_id)
             completed = (
                 "doubletake-ctl", "-socket", self.socket_path, "connect",
                 target_text, *arguments, credential,
@@ -665,10 +780,15 @@ class ApplicationContractProfile(PublishedDoubletakeProfile):
             return _err(ErrorCode.stale_socket)
         if not isinstance(
             payload,
-            (EmptyPayload, ConnectPayload, CredentialPayload, MutePayload,
+            (EmptyPayload, ConnectPayload, DisconnectPayload, CredentialPayload, MutePayload,
              VolumePayload, AudioGatePayload, SourcePayload, PairingPayload, ModesPayload),
         ):
             return _err(ErrorCode.invalid_input)
+        resolution_error = _resolution_payload_error(payload)
+        if resolution_error is not None:
+            return resolution_error
+        if _has_resolution_options(payload) and not self.features.target_resolution:
+            return _err(ErrorCode.unsupported_operation)
         target_text: str | None = None
         if target is not None:
             if not isinstance(target, ReceiverTarget) or type(target.canonical_host) is not str:
@@ -1303,6 +1423,8 @@ class PublishedDoubletakeControl:
 
         if op in {BackendOperation.mute, BackendOperation.unmute}:
             parsed = _parse_mute_ack(response, op, target)
+        elif op is BackendOperation.disconnect:
+            parsed = _parse_disconnect_ack(response, target, payload)
         else:
             parsed = _parse_ack(response, op, target)
         if isinstance(parsed, Err):
@@ -1551,6 +1673,43 @@ def _rejection_code(operation: BackendOperation) -> ErrorCode:
     return ErrorCode.receiver_rejected
 
 
+def _parse_disconnect_ack(
+    value: object,
+    target: ReceiverTarget | None,
+    payload: BackendPayload,
+) -> AckReply | DisconnectReply | Err:
+    if type(value) is not dict or type(value.get("ok")) is not bool:
+        return _err(ErrorCode.dependency_incompatible)
+    if value["ok"] is not True:
+        return _err(ErrorCode.receiver_rejected)
+    typed_fields = {"attempt_id", "outcome"} & set(value)
+    requires_typed = isinstance(payload, DisconnectPayload) and _has_resolution_options(payload)
+    if not typed_fields and not requires_typed:
+        state = value.get("state")
+        if state is not None and (type(state) is not str or not state):
+            return _err(ErrorCode.dependency_incompatible)
+        return AckReply(
+            operation=BackendOperation.disconnect.value,
+            state=state,
+            target=target.canonical_host if target is not None else None,
+        )
+    if not {"target", "attempt_id", "outcome"} <= set(value):
+        return _err(ErrorCode.dependency_incompatible)
+    response_target = value["target"]
+    attempt_id = value["attempt_id"]
+    outcome = value["outcome"]
+    if target is None or type(response_target) is not str or response_target != target.canonical_host:
+        return _err(ErrorCode.dependency_incompatible)
+    if type(attempt_id) is not str:
+        return _err(ErrorCode.dependency_incompatible)
+    try:
+        return DisconnectReply(
+            target=response_target, attempt_id=attempt_id, outcome=outcome,
+        )
+    except (TypeError, ValueError):
+        return _err(ErrorCode.dependency_incompatible)
+
+
 def _parse_ack(
     value: object,
     operation: BackendOperation,
@@ -1618,6 +1777,7 @@ __all__ = [
     "CredentialSubmissionReply",
     "CredentialPayload",
     "DevicesReply",
+    "DisconnectPayload",
     "DispatchFence",
     "EmptyPayload",
     "Handshake",

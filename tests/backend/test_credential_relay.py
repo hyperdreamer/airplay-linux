@@ -34,9 +34,10 @@ from airplay_linux.backend.control import (
 )
 from airplay_linux.domain.operations import ProcessIdentity, SensitiveText
 from airplay_linux.domain.ports import CommandOutput, CommandSpec, CredentialProcessUncertain
-from airplay_linux.domain.resources import AudioPolicy, Diagnostic, Err, ErrorCode, Ok, VolumeLevel
+from airplay_linux.domain.resources import AudioPolicy, Diagnostic, Err, ErrorCode, Ok, Size, VolumeLevel
 from airplay_linux.testing.adapters import Deferred
 from airplay_linux.testing.builders import target
+from .target_resolution_fixture import load_target_resolution_help
 
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "backend"
@@ -68,6 +69,7 @@ def relay_help_tables():
     sender = (FIXTURES / "doubletake-0.5-help.txt").read_text()
     source_sender = (FIXTURES / "doubletake-0.5-source-help.txt").read_text()
     legacy_ctl = (FIXTURES / "doubletake-ctl-0.5-help.txt").read_text()
+    resolution_sender, resolution_ctl, resolution_tokens = load_target_resolution_help()
     assert legacy_ctl.count(_LEGACY_CONNECT_ROW) == 1
     assert legacy_ctl.count(_PIN_ROW) == 1
     return SimpleNamespace(
@@ -76,6 +78,9 @@ def relay_help_tables():
         legacy_ctl=legacy_ctl,
         extended_ctl=legacy_ctl.replace(_LEGACY_CONNECT_ROW, _EXTENDED_CONNECT_ROWS),
         extended_tokens=_EXTENDED_TOKENS,
+        resolution_sender=resolution_sender,
+        resolution_ctl=resolution_ctl,
+        resolution_tokens=resolution_tokens,
     )
 
 
@@ -129,6 +134,11 @@ def _surface(tables, case):
 def _relay_profile(tables, table):
     if table == "legacy":
         features = features_from_help(tables.sender, tables.legacy_ctl)
+    elif table == "resolution":
+        features = features_from_help(
+            tables.resolution_sender, tables.resolution_ctl,
+            advertised=tables.resolution_tokens,
+        )
     else:
         features = features_from_help(
             tables.source_sender, tables.extended_ctl,
@@ -864,3 +874,36 @@ def test_relay_metadata_refusals(relay_help_tables):
     )
     assert len(process.calls) == 1
     assert process.calls[0].secret_indices == ()
+
+
+def test_relay_recognizes_resolution_table_without_promoting_authority(relay_help_tables):
+    profile = _relay_profile(relay_help_tables, "resolution")
+    assert profile.features.target_resolution is True
+    assert profile.features.target_volume is True
+    assert profile.features.credential_relay is True
+    assert profile.features.owned_daemon_control is False
+    assert profile.features.keyring is False
+    assert profile.features.physical_source is False
+    assert profile.features.virtual_source is False
+
+
+def test_resolution_credential_refusal_keeps_dispatch_classification(relay_help_tables):
+    profile = _relay_profile(relay_help_tables, "resolution")
+    profile = replace(profile, features=replace(profile.features, target_resolution=False))
+    process = _CredentialRecordingProcess(CommandOutput(
+        exit_code=0, stdout=b'{"ok": true}', stderr=b"",
+    ))
+    control = PublishedDoubletakeControl(process, profile, record=object(), authority=_RelayAuthority())
+    result = asyncio.run(control.submit_credential(
+        target(),
+        CredentialPayload(
+            value=SensitiveText("resolution-refusal-canary"),
+            max_resolution=Size(width=1920, height=1080),
+            attempt_id="00000000-0000-4000-8000-000000000001",
+        ),
+        SimpleNamespace(), dispatch_fence=lambda: Ok(value=None),
+    ))
+    assert isinstance(result, CredentialDispatchFailure)
+    assert result.dispatch_state == "no_spawn"
+    assert result.error.code is ErrorCode.unsupported_operation
+    assert process.credential_calls == []

@@ -6,15 +6,22 @@ import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
-from airplay_linux.backend.contract import BackendFeatures
+from airplay_linux.backend.contract import (
+    BackendFeatures,
+    DisconnectReply,
+    features_from_help,
+)
 from airplay_linux.backend.control import (
     ApplicationContractProfile,
     BackendOperation,
     ConnectPayload,
+    CredentialPayload,
+    DisconnectPayload,
     EmptyPayload,
     ModesPayload,
     MutePayload,
@@ -29,8 +36,9 @@ from airplay_linux.backend.control import (
 from airplay_linux.diagnostics import diagnostic
 from airplay_linux.domain.operations import InstanceId, OperationContext, OperationId, ProcessIdentity
 from airplay_linux.domain.ports import CommandOutput
-from airplay_linux.domain.resources import AudioPolicy, Err, ErrorCode, Ok, VolumeLevel
+from airplay_linux.domain.resources import AudioPolicy, Err, ErrorCode, Ok, Size, VolumeLevel
 from airplay_linux.testing.builders import physical, target
+from .target_resolution_fixture import load_target_resolution_help
 
 
 class _Process:
@@ -163,6 +171,14 @@ def context():
 def volume_profile():
     profile = secure_profile()
     return replace(profile, features=replace(profile.features, target_volume=True))
+
+
+def resolution_profile():
+    sender, ctl, tokens = load_target_resolution_help()
+    return PublishedDoubletakeProfile(
+        socket_path="/run/private/control.sock",
+        features=features_from_help(sender, ctl, advertised=tokens),
+    )
 
 
 def control_volume_payload(operation="volume"):
@@ -1243,3 +1259,280 @@ def test_subscriptions_are_idempotently_closed_and_notified():
     subscription.close()
     asyncio.run(control.close())
     assert seen == []
+
+
+def test_resolution_connect_and_disconnect_argv_are_exact():
+    profile = resolution_profile()
+    payload = ConnectPayload(
+        audio=AudioPolicy(enabled=True), initial_volume=VolumeLevel(value=30),
+        max_resolution=Size(width=1920, height=1080),
+        attempt_id="00000000-0000-4000-8000-000000000001",
+    )
+    command = profile.argv(BackendOperation.connect, target(), payload)
+    assert command.argv == (
+        "doubletake-ctl", "-socket", profile.socket_path, "connect", "192.0.2.10",
+        "--audio", "on", "--volume", "30", "--max-resolution", "1920x1080",
+        "--attempt-id", "00000000-0000-4000-8000-000000000001",
+    )
+    ack = profile.argv(
+        BackendOperation.disconnect, target(), DisconnectPayload(
+            attempt_id="00000000-0000-4000-8000-000000000001",
+            resolution_failure_ack=True,
+        ),
+    )
+    assert ack.argv == (
+        "doubletake-ctl", "-socket", profile.socket_path, "disconnect", "192.0.2.10",
+        "--attempt-id", "00000000-0000-4000-8000-000000000001",
+        "--resolution-failure-ack",
+    )
+    assert command.secret_indices == () and ack.secret_indices == ()
+
+
+def test_resolution_disconnect_reply_is_typed_and_attempt_correlated():
+    attempt = "00000000-0000-4000-8000-000000000001"
+    features = replace(secure_features(), target_resolution=True)
+    profile = PublishedDoubletakeProfile(
+        socket_path="/run/user/1000/private.sock",
+        features=features,
+        owner_token="owner-token",
+        instance_uuid=InstanceId(UUID(int=9)),
+        protocol_version="v1",
+    )
+    process = _Process([
+        output(json.dumps(owned_status())),
+        output(json.dumps(owned_status())),
+        output(json.dumps({
+            "ok": True, "target": "192.0.2.10", "attempt_id": attempt,
+            "outcome": "active_stopped",
+        })),
+    ])
+    control = PublishedDoubletakeControl(process, profile)
+    assert isinstance(asyncio.run(control.handshake("owner-token", InstanceId(UUID(int=9)))), Ok)
+    result = asyncio.run(control.request(
+        BackendOperation.disconnect, target(),
+        DisconnectPayload(attempt_id=attempt), context(), dispatch_fence=_open_fence,
+    ))
+    assert isinstance(result, Ok)
+    assert isinstance(result.value, DisconnectReply)
+    assert result.value.target == "192.0.2.10"
+    assert result.value.attempt_id == attempt
+    assert result.value.outcome == "active_stopped"
+
+
+def test_resolution_no_token_preserves_auto_and_legacy_relay_argv():
+    full = resolution_profile()
+    no_token = replace(full, features=replace(full.features, target_resolution=False))
+    base = (
+        "doubletake-ctl", "-socket", "/run/private/control.sock",
+        "connect", "192.0.2.10",
+    )
+    assert no_token.argv(BackendOperation.connect, target(), ConnectPayload()).argv == base
+    assert no_token.argv(
+        BackendOperation.connect, target(),
+        ConnectPayload(audio=AudioPolicy(enabled=True), initial_volume=VolumeLevel(value=30)),
+    ).argv == base + ("--audio", "on", "--volume", "30")
+    relay = no_token.argv(
+        BackendOperation.submit_pairing, target(), CredentialPayload(value="5141"),
+    )
+    assert relay.argv == base + ("5141",)
+    assert relay.secret_indices == (5,)
+
+
+def test_resolution_options_refuse_before_any_io_without_capability():
+    base = resolution_profile()
+    features = replace(base.features, target_resolution=False)
+    process = _Process([output(
+        '{"ok":false,"state":"idle","has_audio":false,"audio_muted":false}',
+        exit_code=1,
+    )])
+    control = PublishedDoubletakeControl(process, replace(base, features=features))
+    payload = ConnectPayload(
+        max_resolution=Size(width=1920, height=1080),
+        attempt_id="00000000-0000-4000-8000-000000000001",
+    )
+    result = asyncio.run(control.request(
+        BackendOperation.connect, target(), payload, context(),
+        dispatch_fence=_open_fence,
+    ))
+    assert isinstance(result, Err)
+    assert result.error.code is ErrorCode.unsupported_operation
+    assert process.calls == []
+
+
+def test_target_resolution_survives_composition_capability_derivation():
+    from airplay_linux.backend.contract import CredentialProofVerdict
+    from airplay_linux.runtime import derive_composition_capabilities
+
+    class Launcher:
+        production_graph = True
+
+        def available(self):
+            return True
+
+    features = resolution_profile().features
+    proof = CredentialProofVerdict(
+        service_leg="passed", backend_positive_leg="passed",
+        backend_negative_leg="passed", failure=None,
+    )
+    derived = derive_composition_capabilities(
+        features, Launcher(),
+        proof, SimpleNamespace(physical_inventory_available=True), None,
+    )
+    assert derived.target_resolution is True
+    assert derived.target_volume is True
+    assert derived.owned_daemon_control is True
+    assert derived.physical_source is True
+    assert derived.keyring is True
+
+    class UnavailableLauncher:
+        production_graph = False
+
+        def available(self):
+            return False
+
+    denied = derive_composition_capabilities(
+        features, UnavailableLauncher(),
+        proof, SimpleNamespace(physical_inventory_available=True), None,
+    )
+    assert denied.target_resolution is True
+    assert denied.owned_daemon_control is False
+
+
+def test_resolution_payloads_reject_invalid_types_and_correlations():
+    resolution = Size(width=1920, height=1080)
+    odd = Size(width=1921, height=1080)
+    attempt = "00000000-0000-4000-8000-000000000001"
+    with pytest.raises((TypeError, ValueError)):
+        ConnectPayload(max_resolution=object(), attempt_id=attempt)
+    with pytest.raises((TypeError, ValueError)):
+        ConnectPayload(max_resolution=odd, attempt_id=attempt)
+    with pytest.raises((TypeError, ValueError)):
+        ConnectPayload(max_resolution=resolution)
+    with pytest.raises((TypeError, ValueError)):
+        ConnectPayload(attempt_id=attempt)
+    with pytest.raises((TypeError, ValueError)):
+        ConnectPayload(max_resolution=resolution, attempt_id="bad id")
+    with pytest.raises((TypeError, ValueError)):
+        CredentialPayload(value="5141", max_resolution=resolution)
+    assert CredentialPayload(value="5141", attempt_id=attempt).attempt_id == attempt
+    with pytest.raises((TypeError, ValueError)):
+        CredentialPayload(value="5141", attempt_id=1)
+    with pytest.raises((TypeError, ValueError)):
+        DisconnectPayload(resolution_failure_ack=1)
+    with pytest.raises((TypeError, ValueError)):
+        DisconnectPayload(resolution_failure_ack=True)
+    with pytest.raises((TypeError, ValueError)):
+        DisconnectPayload(attempt_id="bad id")
+    assert DisconnectPayload() == DisconnectPayload(
+        attempt_id=None, resolution_failure_ack=False,
+    )
+
+
+def test_resolution_credential_argv_keeps_secret_last_and_redaction_exact():
+    profile = resolution_profile()
+    attempt = "00000000-0000-4000-8000-000000000001"
+    cap_only = profile.argv(
+        BackendOperation.submit_pairing, target(),
+        CredentialPayload(
+            value="5141", max_resolution=Size(width=1920, height=1080),
+            attempt_id=attempt,
+        ),
+    )
+    assert cap_only.argv == (
+        "doubletake-ctl", "-socket", profile.socket_path, "connect", "192.0.2.10",
+        "--max-resolution", "1920x1080", "--attempt-id", attempt, "5141",
+    )
+    assert cap_only.secret_indices == (9,)
+    assert cap_only.redacted_argv[-1] == "<redacted>"
+    full = profile.argv(
+        BackendOperation.submit_pairing, target(),
+        CredentialPayload(
+            value="5141", audio=AudioPolicy(enabled=True),
+            initial_volume=VolumeLevel(value=30),
+            max_resolution=Size(width=1920, height=1080), attempt_id=attempt,
+        ),
+    )
+    assert full.secret_indices == (13,)
+    assert full.redacted_argv[-1] == "<redacted>"
+    assert "5141" not in repr(full)
+
+
+@pytest.mark.asyncio
+async def test_resolution_mutations_preserve_dispatch_and_daemon_authority_fences():
+    stages = (
+        "missing_authority", "missing_fence", "stale_target", "rejected_owner",
+        "changed_owner", "late_owner", "valid",
+    )
+    for stage in stages:
+        proof = OwnershipProof(
+            kind="evidence", daemon=ProcessIdentity(pid=300, start_ticks=3),
+            socket_entry=(1, 2), generation=1, handshake=None,
+        )
+        calls = []
+        current = True
+
+        class Authority:
+            def allows(self, operation):
+                return True
+
+            async def authorize(self, record, operation, receiver, fence):
+                nonlocal current
+                calls.append("authorize")
+                if stage == "rejected_owner":
+                    return Err(error=diagnostic(ErrorCode.ownership_mismatch))
+                if stage == "stale_target":
+                    current = False
+                return Ok(value=proof)
+
+            async def prove(self, record):
+                calls.append("prove")
+                return Ok(value=replace(proof, generation=2) if stage == "changed_owner" else proof)
+
+            async def confirm(self, record, original):
+                calls.append("confirm")
+                assert original == proof
+                if stage == "late_owner":
+                    return Err(error=diagnostic(ErrorCode.ownership_mismatch))
+                return Ok(value=None)
+
+        process = _Process([output(
+            '{"ok":true,"state":"connecting","device":"192.0.2.10",'
+            '"has_audio":false,"audio_muted":false}',
+        )])
+        profile = resolution_profile()
+        profile = replace(profile, features=replace(profile.features, owned_daemon_control=True))
+        control = PublishedDoubletakeControl(
+            process, profile, record=object(),
+            authority=None if stage == "missing_authority" else Authority(),
+        )
+
+        def fence():
+            calls.append("fence")
+            return Ok(value=None) if current else Err(error=diagnostic(ErrorCode.stale_target))
+
+        result = await control.request(
+            BackendOperation.connect, target(),
+            ConnectPayload(
+                max_resolution=Size(width=1920, height=1080),
+                attempt_id="00000000-0000-4000-8000-000000000001",
+            ),
+            context(), dispatch_fence=None if stage == "missing_fence" else fence,
+        )
+        if stage == "valid":
+            assert isinstance(result, Ok)
+        else:
+            expected = {
+                "missing_authority": ErrorCode.dependency_incompatible,
+                "missing_fence": ErrorCode.dependency_incompatible,
+                "stale_target": ErrorCode.stale_target,
+                "rejected_owner": ErrorCode.ownership_mismatch,
+                "changed_owner": ErrorCode.stale_event,
+                "late_owner": ErrorCode.ownership_mismatch,
+            }[stage]
+            assert isinstance(result, Err)
+            assert result.error.code is expected
+        assert len(process.calls) == (1 if stage in {"valid", "late_owner"} else 0)
+        if stage in {"missing_authority", "missing_fence"}:
+            assert calls == []
+        if stage in {"valid", "late_owner"}:
+            assert calls == ["authorize", "prove", "fence", "confirm"]

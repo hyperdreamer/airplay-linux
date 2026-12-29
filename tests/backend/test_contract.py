@@ -26,6 +26,7 @@ from airplay_linux.backend.contract import (
 )
 from airplay_linux.domain.ports import CommandOutput, CommandSpec
 from airplay_linux.domain.resources import Err, ErrorCode, Ok
+from .target_resolution_fixture import load_target_resolution_help
 
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "backend"
@@ -1372,3 +1373,75 @@ def test_empty_device_name_is_still_refused_for_a_live_stream():
 
     assert isinstance(result, Err)
     assert result.error.code is ErrorCode.dependency_incompatible
+
+
+def test_target_resolution_third_table_and_token_matrix():
+    sender, ctl, tokens = load_target_resolution_help()
+    features = features_from_help(sender, ctl, advertised=tokens)
+    assert features.target_resolution is True
+    assert features.target_volume is True
+    assert features.source_reporting is True
+    assert features.credential_relay is True
+    assert features.profile == "doubletake-0.5+source"
+    no_resolution_token = features_from_help(
+        sender, ctl, advertised=tokens - {"target-resolution"},
+    )
+    assert no_resolution_token.profile == "doubletake-0.5+source"
+    assert no_resolution_token.target_resolution is False
+    assert no_resolution_token.target_volume is True
+    assert no_resolution_token.credential_relay is True
+    assert no_resolution_token.source_reporting is True
+    assert no_resolution_token.source_reporting_complete is True
+    for removed in ({"target-volume"}, {"status-source"}, {"capabilities-v1"}):
+        reduced = features_from_help(sender, ctl, advertised=tokens - removed)
+        assert reduced.target_resolution is False
+        assert reduced.profile == "doubletake-unknown"
+    without_completeness = features_from_help(
+        sender, ctl, advertised=tokens - {"status-source-complete"},
+    )
+    assert without_completeness.target_resolution is True
+    assert without_completeness.target_volume is True
+    assert without_completeness.credential_relay is True
+    assert without_completeness.source_reporting is True
+
+
+def test_target_resolution_requires_exact_rows_and_own_scope():
+    sender, ctl, tokens = load_target_resolution_help()
+    for row, replacement in (
+        ("volume", "Set mirrored audio level for all streams"),
+        ("audio", "Close mirrored audio for all streams"),
+        ("disconnect", "Stop mirroring for all streams"),
+    ):
+        lines = ctl.splitlines()
+        original = next(line for line in lines if line.startswith(f"  {row} "))
+        changed = original.replace(
+            "all streams, or only the given IP", replacement,
+        )
+        assert changed != original
+        features = features_from_help(sender, ctl.replace(original, changed), advertised=tokens)
+        assert features.profile == "doubletake-unknown"
+        assert features.target_resolution is False
+    unknown = features_from_help(sender, ctl, advertised=tokens | {"unexpected"})
+    assert unknown.profile == "doubletake-unknown"
+    assert unknown.target_resolution is False
+    missing_base = features_from_help(sender, ctl, advertised=tokens - {"target-volume"})
+    assert missing_base.profile == "doubletake-unknown"
+    assert missing_base.target_resolution is False
+
+
+def test_target_resolution_keeps_historical_profile_recognition():
+    sender = (FIXTURES / "doubletake-0.5-source-help.txt").read_text()
+    ctl = (FIXTURES / "doubletake-ctl-0.5-help.txt").read_text()
+    old_tokens = frozenset({
+        "capabilities-v1", "status-source", "target-resolution",
+    })
+    features = features_from_help(sender, ctl, advertised=old_tokens)
+    assert features.profile == "doubletake-0.5+source"
+    assert features.target_volume is False
+    assert features.target_resolution is False
+
+
+def test_target_resolution_feature_rejects_nonboolean_gate():
+    sender, ctl, tokens = load_target_resolution_help()
+    with pytest.raises(TypeError, match="backend capability target_resolution must be a boolean"):
+        replace(features_from_help(sender, ctl, advertised=tokens), target_resolution=1)
