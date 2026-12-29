@@ -20,8 +20,8 @@ from airplay_linux.domain.messages import (
 from airplay_linux.domain.operations import InstanceId, StreamHandle
 from airplay_linux.domain.records import DaemonRecord
 from airplay_linux.domain.resources import (
-    AudioState, Diagnostic, DisplayState, Err, ErrorCode, IntentStage, Mode, Ok,
-    PhysicalMonitorSource, Result, TransportState, TrustState, VolumeLevel,
+    AudioState, Diagnostic, DisplayState, Err, ErrorCode, IntentStage, MirrorVideoPolicy,
+    Mode, Ok, PhysicalMonitorSource, Result, TransportState, TrustState, VolumeLevel,
 )
 
 from .cleanup import runtime_for
@@ -335,9 +335,13 @@ class ReconnectLifecycle(VirtualLifecycle):
             initial = None
         audio_runtime(ctx).start_volume = initial
         operation = ctx.new_transport_lease(_current_context(ctx))
+        mirror_policy = (
+            self.deps.mirror_video_policy
+            if ctx.state.mode is Mode.MIRROR else MirrorVideoPolicy()
+        )
         ctx.apply(transport=TransportState.Connecting, intent_stage=IntentStage.starting)
 
-        async def start(policy=policy, initial=initial):
+        async def start(policy=policy, initial=initial, mirror_policy=mirror_policy):
             # Selection/probe may have crossed an await. Check the discovery
             # authority again before handing any command to the transport.
             view = self.deps.discovery.current(ctx.state.receiver_id)
@@ -347,7 +351,11 @@ class ReconnectLifecycle(VirtualLifecycle):
             self.deps.transport.update_target(target, ctx.state.receiver_id)
             return await self._with_backend_events(
                 ctx, operation,
-                lambda: self.deps.transport.start_stream(target, source, policy, operation, initial_volume=initial),
+                lambda: self.deps.transport.start_stream(
+                    target, source, policy, operation,
+                    initial_volume=initial,
+                    mirror_video_policy=mirror_policy,
+                ),
                 acquisition=True,
             )
 

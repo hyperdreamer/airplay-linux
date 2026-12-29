@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from uuid import UUID
 
 import pytest
 
@@ -10,8 +11,8 @@ from airplay_linux.domain.messages import (
     DiscoveryEvent, EmptyPayload, FailurePayload, Pair, Retry, RetryCleanup, SetMuted,
     Start, Stop, SubmitPairing, TimerEvent, TransportEvent, TransportEventKind,
 )
-from airplay_linux.domain.operations import SensitiveText
-from airplay_linux.domain.records import SessionSnapshot
+from airplay_linux.domain.operations import InstanceId, ProcessIdentity, SensitiveText
+from airplay_linux.domain.records import DaemonRecord, SessionSnapshot
 from airplay_linux.domain.resources import (
     AudioPolicy,
     AudioState,
@@ -23,6 +24,7 @@ from airplay_linux.domain.resources import (
     Mode,
     Ok,
     SessionPhase,
+    Size,
     StartRequest,
     TransportState,
     TrustState,
@@ -39,7 +41,10 @@ from virtual_scenarios import (
 )
 
 
-def recovery_rig(*, transport=None, restart=None, volume=False):
+def recovery_rig(
+    *, transport=None, restart=None, volume=False,
+    mirror_video_policy: MirrorVideoPolicy | None = None,
+):
     rig = make_rig(transport=transport)
     report = rig.deps.capabilities()
     rig.deps = replace(rig.deps, capabilities=lambda: replace(report, volume=volume))
@@ -47,6 +52,8 @@ def recovery_rig(*, transport=None, restart=None, volume=False):
         subscription.close()
     if restart is not None:
         rig.deps = replace(rig.deps, restart_daemon=restart)
+    if mirror_video_policy is not None:
+        rig.deps = replace(rig.deps, mirror_video_policy=mirror_video_policy)
     handlers = compose_reconnect_handlers(
         virtual_handlers(rig.deps), build_reconnect_handlers(rig.deps),
     )
@@ -72,6 +79,71 @@ async def start_session(rig, destination=None, *, mode=Mode.VIRTUAL, audio=False
 
 def starts(rig):
     return rig.journal.calls("transport.start_stream")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement",
+    ["same_address_endpoint_generation", "daemon_instance"],
+    ids=["endpoint-generation", "daemon-instance"],
+)
+async def test_composed_mirror_reconnect_preserves_cap_with_fresh_attempts(replacement):
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    expected_policy = {"max_size": {"width": 1920, "height": 1080}}
+    replacement_instance = InstanceId(UUID(int=10))
+    transport = ContextTransport()
+    restart_gate = Deferred()
+
+    async def restart_daemon():
+        await restart_gate.wait()
+        return Ok(value=DaemonRecord(
+            schema_version=1,
+            instance_uuid=replacement_instance,
+            owner_token="reconnect-test-owner",
+            app=ProcessIdentity(pid=101, start_ticks=102),
+            supervisor=ProcessIdentity(pid=103, start_ticks=104),
+            daemon=ProcessIdentity(pid=105, start_ticks=106),
+            protocol_version="1",
+            socket_path="/fake/private/socket",
+            lifecycle="running",
+            runtime_directory="/fake/private",
+        ))
+
+    rig = recovery_rig(
+        transport=transport,
+        restart=restart_daemon if replacement == "daemon_instance" else None,
+        mirror_video_policy=policy,
+    )
+    destination = target()
+    await start_session(rig, destination, mode=Mode.MIRROR, audio=False)
+    first = starts(rig)[0]
+    assert first["mirror_video_policy"] == expected_policy
+
+    kind = (
+        TransportEventKind.network_lost
+        if replacement == "same_address_endpoint_generation"
+        else TransportEventKind.daemon_exit
+    )
+    rig.transport.emit(stream_event(rig, kind, destination))
+    await settle(rig)
+    if replacement == "same_address_endpoint_generation":
+        rig.discovery.add_target(target(endpoint_generation=2))
+        await advance_retry(rig)
+    else:
+        rig.transport.daemon_instance_uuid = replacement_instance
+        restart_gate.resolve(None)
+        await settle(rig)
+
+    second = starts(rig)[1]
+    assert second["mirror_video_policy"] == expected_policy
+    assert second["context"]["operation_id"] != first["context"]["operation_id"]
+    assert second["context"]["transport_lease_id"] != first["context"]["transport_lease_id"]
+    after = rig.manager.snapshot(destination.receiver_id)
+    assert after.stream is not None
+    if replacement == "same_address_endpoint_generation":
+        assert after.stream.endpoint_generation == 2
+    else:
+        assert after.stream.daemon_instance_uuid == replacement_instance
 
 
 async def advance_retry(rig):
@@ -576,7 +648,8 @@ async def test_pairing_completion_waits_for_original_connection_before_reconnect
                 await gate.wait()
             return result
 
-    rig = recovery_rig(transport=ConnectingPair())
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    rig = recovery_rig(transport=ConnectingPair(), mirror_video_policy=policy)
     rig.discovery.add_target(target())
     rig.capture.add_physical(physical())
     await rig.manager.dispatch(Start(receiver_id=target().receiver_id, request=StartRequest(
@@ -602,6 +675,13 @@ async def test_pairing_completion_waits_for_original_connection_before_reconnect
     assert len(rig.transport.streams) == 1
     assert not rig.manager.pending_resources(pairing.receiver_id)
     assert len(starts(rig)) == 2
+    expected_policy = (
+        {"max_size": {"width": 1920, "height": 1080}}
+        if mode is Mode.MIRROR else {"max_size": None}
+    )
+    assert [call["mirror_video_policy"] for call in starts(rig)] == [
+        expected_policy, expected_policy,
+    ]
     assert not rig.display.removed
     assert not rig.capture.released
 

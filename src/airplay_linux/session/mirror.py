@@ -341,13 +341,18 @@ class MirrorLifecycle:
         initial = audio_runtime(ctx).start_volume
         if not self.deps.capabilities().volume or not policy.enabled:
             initial = None
+        mirror_video_policy = self.deps.mirror_video_policy
         ctx.launch(
             Route.mirror,
             "transport_start",
             context,
-            lambda target=target, source=source, policy=policy, context=context, initial=initial: self.deps.transport.start_stream(
-                target, source, policy, context, initial_volume=initial,
-            ),
+            lambda target=target, source=source, policy=policy, context=context,
+                   initial=initial, mirror_video_policy=mirror_video_policy:
+                self.deps.transport.start_stream(
+                    target, source, policy, context,
+                    initial_volume=initial,
+                    mirror_video_policy=mirror_video_policy,
+                ),
             acquisition=True,
         )
 
