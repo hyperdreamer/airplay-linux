@@ -80,10 +80,13 @@ def _validate_attempt_id(value: str | None, *, name: str = "attempt_id") -> None
 def _validate_max_resolution(value: Size | None, *, name: str = "max_resolution") -> None:
     try:
         MirrorVideoPolicy(max_size=value)
+        if value is not None:
+            # Recheck the dimensions of an existing, potentially forged Size.
+            Size(width=value.width, height=value.height)
     except (TypeError, ValueError) as error:
         if type(value) is not Size and value is not None:
             raise TypeError(f"{name} must be a Size or None") from error
-        raise ValueError(f"{name} must have even dimensions") from error
+        raise ValueError(f"{name} must have even integer dimensions between 2 and 16384") from error
 
 
 def _validate_connect_resolution(max_resolution: Size | None, attempt_id: str | None) -> None:
@@ -1682,9 +1685,7 @@ def _parse_disconnect_ack(
         return _err(ErrorCode.dependency_incompatible)
     if value["ok"] is not True:
         return _err(ErrorCode.receiver_rejected)
-    typed_fields = {"attempt_id", "outcome"} & set(value)
-    requires_typed = isinstance(payload, DisconnectPayload) and _has_resolution_options(payload)
-    if not typed_fields and not requires_typed:
+    if not isinstance(payload, DisconnectPayload) or payload.attempt_id is None:
         state = value.get("state")
         if state is not None and (type(state) is not str or not state):
             return _err(ErrorCode.dependency_incompatible)
@@ -1700,7 +1701,7 @@ def _parse_disconnect_ack(
     outcome = value["outcome"]
     if target is None or type(response_target) is not str or response_target != target.canonical_host:
         return _err(ErrorCode.dependency_incompatible)
-    if type(attempt_id) is not str:
+    if type(attempt_id) is not str or attempt_id != payload.attempt_id:
         return _err(ErrorCode.dependency_incompatible)
     try:
         return DisconnectReply(

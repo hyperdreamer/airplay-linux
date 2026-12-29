@@ -12,7 +12,9 @@ from uuid import UUID
 import pytest
 
 from airplay_linux.backend.contract import (
+    AckReply,
     BackendFeatures,
+    CredentialDispatchFailure,
     DisconnectReply,
     features_from_help,
 )
@@ -1317,6 +1319,159 @@ def test_resolution_disconnect_reply_is_typed_and_attempt_correlated():
     assert result.value.target == "192.0.2.10"
     assert result.value.attempt_id == attempt
     assert result.value.outcome == "active_stopped"
+
+
+@pytest.mark.parametrize("outcome", [
+    "active_stopped", "failure_acknowledged", "already_retired", "attempt_mismatch",
+])
+@pytest.mark.parametrize("resolution_failure_ack", [False, True])
+def test_resolution_disconnect_rejects_mismatched_attempt_id(outcome, resolution_failure_ack):
+    profile = replace(
+        secure_profile(), features=replace(secure_features(), target_resolution=True),
+    )
+    process = _Process([
+        output(json.dumps(owned_status())),
+        output(json.dumps(owned_status())),
+        output(json.dumps({
+            "ok": True, "target": "192.0.2.10", "attempt_id": "attempt-B",
+            "outcome": outcome,
+        })),
+    ])
+    control = PublishedDoubletakeControl(process, profile)
+    assert isinstance(asyncio.run(control.handshake("owner-token", InstanceId(UUID(int=9)))), Ok)
+    notices = []
+    control.subscribe(notices.append)
+
+    result = asyncio.run(control.request(
+        BackendOperation.disconnect, target(),
+        DisconnectPayload(
+            attempt_id="attempt-A", resolution_failure_ack=resolution_failure_ack,
+        ),
+        context(), dispatch_fence=_open_fence,
+    ))
+
+    assert isinstance(result, Err)
+    assert result.error.code is ErrorCode.dependency_incompatible
+    assert len(process.calls) == 3
+    expected_suffix = ("disconnect", "192.0.2.10", "--attempt-id", "attempt-A")
+    if resolution_failure_ack:
+        expected_suffix += ("--resolution-failure-ack",)
+    assert process.calls[-1][0].argv[3:] == expected_suffix
+    assert notices == []
+
+
+@pytest.mark.parametrize("payload", [EmptyPayload(), DisconnectPayload()], ids=["empty", "optionless"])
+@pytest.mark.parametrize("extra_fields", [
+    {},
+    {"target": "192.0.2.10", "attempt_id": "attempt-B", "outcome": "active_stopped"},
+    {"attempt_id": "attempt-B"},
+    {"outcome": "already_retired"},
+    {"target": False, "attempt_id": None, "outcome": 1},
+], ids=["legacy", "complete", "attempt_only", "outcome_only", "malformed"])
+def test_resolution_legacy_disconnect_preserves_ack_reply_with_extra_typed_fields(payload, extra_fields):
+    profile = replace(
+        secure_profile(), features=replace(secure_features(), target_resolution=True),
+    )
+    process = _Process([
+        output(json.dumps(owned_status())),
+        output(json.dumps(owned_status())),
+        output(json.dumps({"ok": True, "state": "idle", **extra_fields})),
+    ])
+    control = PublishedDoubletakeControl(process, profile)
+    assert isinstance(asyncio.run(control.handshake("owner-token", InstanceId(UUID(int=9)))), Ok)
+
+    result = asyncio.run(control.request(
+        BackendOperation.disconnect, target(), payload, context(),
+        dispatch_fence=_open_fence,
+    ))
+
+    assert result == Ok(value=AckReply(
+        operation="disconnect", state="idle", target="192.0.2.10",
+    ))
+    assert len(process.calls) == 3
+    assert process.calls[-1][0].argv[3:] == ("disconnect", "192.0.2.10")
+
+
+@pytest.mark.parametrize("payload_type", [ConnectPayload, CredentialPayload])
+@pytest.mark.parametrize("dimension", ["width", "height"])
+@pytest.mark.parametrize("value", [-2, 0, 16386, False, 2.0, 3])
+def test_resolution_payload_constructors_reject_forged_dimensions(payload_type, dimension, value):
+    size = Size(width=1920, height=1080)
+    object.__setattr__(size, dimension, value)
+    arguments = {"max_resolution": size, "attempt_id": "attempt-A"}
+    if payload_type is CredentialPayload:
+        arguments["value"] = "5141"
+
+    with pytest.raises((TypeError, ValueError)):
+        payload_type(**arguments)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile_type", [PublishedDoubletakeProfile, ApplicationContractProfile])
+@pytest.mark.parametrize("payload_type", [ConnectPayload, CredentialPayload])
+@pytest.mark.parametrize("dimension", ["width", "height"])
+@pytest.mark.parametrize("value", [-2, 0, 16386, False, 2.0, 3])
+async def test_resolution_control_boundary_rejects_forged_dimensions_before_argv_and_io(
+    profile_type, payload_type, dimension, value,
+):
+    size = Size(width=1920, height=1080)
+    arguments = {"max_resolution": size, "attempt_id": "attempt-A"}
+    if payload_type is CredentialPayload:
+        arguments["value"] = "5141"
+    payload = payload_type(**arguments)
+    object.__setattr__(size, dimension, value)
+    profile = profile_type(
+        socket_path="/run/private/control.sock",
+        features=replace(secure_features(), target_resolution=True, credential_relay=True),
+    )
+    operation = (
+        BackendOperation.submit_pairing if payload_type is CredentialPayload
+        else BackendOperation.connect
+    )
+
+    command = profile.try_argv(operation, target(), payload)
+
+    assert isinstance(command, Err)
+    assert command.error.code is ErrorCode.invalid_input
+    process = _Process([])
+    control = PublishedDoubletakeControl(process, profile)
+    if payload_type is CredentialPayload:
+        result = await control.submit_credential(
+            target(), payload, context(), dispatch_fence=_open_fence,
+        )
+        assert isinstance(result, CredentialDispatchFailure)
+        assert result.dispatch_state == "no_spawn"
+    else:
+        result = await control.request(
+            operation, target(), payload, context(), dispatch_fence=_open_fence,
+        )
+    assert isinstance(result, Err)
+    assert result.error.code is ErrorCode.invalid_input
+    assert process.calls == []
+
+
+@pytest.mark.parametrize("payload_type", [ConnectPayload, CredentialPayload])
+@pytest.mark.parametrize("width,height,encoded_size", [
+    (2, 16384, "2x16384"), (16384, 2, "16384x2"),
+])
+def test_resolution_control_accepts_inclusive_dimension_bounds(payload_type, width, height, encoded_size):
+    arguments = {
+        "max_resolution": Size(width=width, height=height), "attempt_id": "attempt-A",
+    }
+    if payload_type is CredentialPayload:
+        arguments["value"] = "5141"
+    payload = payload_type(**arguments)
+    operation = (
+        BackendOperation.submit_pairing if payload_type is CredentialPayload
+        else BackendOperation.connect
+    )
+
+    command = resolution_profile().try_argv(operation, target(), payload)
+
+    assert isinstance(command, Ok)
+    assert command.value.argv[5:9] == (
+        "--max-resolution", encoded_size, "--attempt-id", "attempt-A",
+    )
 
 
 def test_resolution_no_token_preserves_auto_and_legacy_relay_argv():
