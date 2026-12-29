@@ -7938,10 +7938,10 @@ index b63218a63534f7fac793e7abc79c9835113c1f05..9686b012fdffa9f75413cfa88e61b5ec
  	return width, height, nil
  }
 diff --git a/internal/daemon/daemon.go b/internal/daemon/daemon.go
-index eed221b6a0418cabc6a56aabd09141913d28b13d..7fd822ea7e714ca2b074c123880f32537ec2e79d 100644
+index eed221b6a0418cabc6a56aabd09141913d28b13d..e4db504eca17db5051ebf1db339d74574df5c6b6 100644
 --- a/internal/daemon/daemon.go
 +++ b/internal/daemon/daemon.go
-@@ -1,2268 +1,2404 @@
+@@ -1,2268 +1,2406 @@
  package daemon
  
  import (
@@ -9795,8 +9795,10 @@ index eed221b6a0418cabc6a56aabd09141913d28b13d..7fd822ea7e714ca2b074c123880f3253
  	)
  	if err != nil {
 +		d.mu.Lock()
-+		if d.streams[target] == entry {
-+			entry.resolutionFailure = errors.Is(err, airplay.ErrResolutionUnsupported)
++		key := resolutionAttemptKey{target: target, attemptID: entry.attemptID}
++		release := d.resolutionRetiring[key]
++		if d.streams[target] == entry || (release != nil && release.entry == entry) {
++			entry.resolutionFailure = entry.resolutionFailure || errors.Is(err, airplay.ErrResolutionUnsupported)
 +		}
 +		d.mu.Unlock()
  		removeStream(fmt.Sprintf("mirror setup failed: %v", err))

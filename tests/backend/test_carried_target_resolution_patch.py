@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from tests.backend.test_carried_source_patch import PATCHES, assert_legacy_patch_hashes
 
 
@@ -155,6 +157,35 @@ def test_legacy_disconnect_completion_trace() -> None:
 
 def test_setup_failure_joins_cleanup_trace() -> None:
     assert one_trace("setup_failure_joined")["trace"] == "setup_failure_joined"
+
+
+@pytest.mark.parametrize("mode", ("natural", "newer_attempt", "explicit_stop"))
+def test_late_setup_resolution_failure_trace(mode: str) -> None:
+    trace = one_trace(f"late_setup_{mode}")
+    attempt = "00000000-0000-4000-8000-000000000001"
+    assert trace["attempt_id"] == attempt
+    assert (trace["maximum_width"], trace["maximum_height"]) == (2, 2)
+    assert (trace["prepared_width"], trace["prepared_height"]) == (2, 2)
+    assert trace["setup_calls"] == 2 and trace["refreshes"] == 2
+    acknowledgement = trace["acknowledgement"]
+    assert acknowledgement["ok"] is True
+    assert acknowledgement["target"] == "192.0.2.10"
+    assert acknowledgement["attempt_id"] == attempt
+    if mode == "explicit_stop":
+        assert trace["completed_before_ack"] is True
+        assert "resolution_failures" not in trace["status"]
+        assert acknowledgement["disconnect_outcome"] == "active_stopped"
+    else:
+        assert trace["completed_before_ack"] is False
+        assert trace["status"]["resolution_failures"] == [{
+            "target": "192.0.2.10", "attempt_id": attempt, "code": "resolution_unsupported",
+        }]
+        assert acknowledgement["disconnect_outcome"] == "failure_acknowledged"
+    if mode == "newer_attempt":
+        assert trace["newer_resources_unchanged"] is True
+        assert trace["status"]["streams"][0]["attempt_id"] == "B"
+        assert acknowledgement["state"] == "streaming"
+        assert acknowledgement["streams"][0]["attempt_id"] == "B"
 
 
 def test_encoded_resolution_failure_trace() -> None:

@@ -454,6 +454,7 @@ type ResolutionProofIO struct {
 	EndVideo           <-chan struct{}
 	CaptureEnd         <-chan struct{}
 	BeforeEncodedRead  func()
+	BeforeRefreshReturn func(int)
 	OnCapture          func(int, int, VideoCodec) error
 	OnPreparationClose func()
 	SetupCalls         int
@@ -516,6 +517,9 @@ func (c *AirPlayClient) getInfoWithTimeout(time.Duration) (*ReceiverInfo, error)
 	}
 	c.info = proofInfo(ProofIO.Candidates[index])
 	ProofIO.Refreshes++
+	if ProofIO.BeforeRefreshReturn != nil {
+		ProofIO.BeforeRefreshReturn(ProofIO.Refreshes)
+	}
 	return c.info, nil
 }
 func (c *AirPlayClient) applyReceiverInfoUpdate(map[string]interface{}, string) (*ReceiverInfo, error) {
@@ -1156,6 +1160,138 @@ func TestResolutionSetupFailureRetiringOwner(t *testing.T) {
 	}
 	d.streamWorkers.Wait()
 	fmt.Println("TRACE_JSON={\"trace\":\"setup_failure_joined\"}")
+}
+
+func TestResolutionSetupFailureAfterCaptureRetirement(t *testing.T) {
+	for _, mode := range []string{"natural", "newer_attempt", "explicit_stop"} {
+		t.Run(mode, func(t *testing.T) {
+			paused, resume, endCapture := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var resumeOnce sync.Once
+			var prepared []airplay.VideoSize
+			io := &airplay.ResolutionProofIO{
+				Candidates: []airplay.VideoSize{{Width: 1920, Height: 1920}, {Width: 1080, Height: 1920}},
+				Digest: true, CaptureEnd: endCapture,
+				BeforeRefreshReturn: func(refresh int) {
+					if refresh == 2 {
+						close(paused)
+						<-resume
+					}
+				},
+				OnCapture: func(width, height int, _ airplay.VideoCodec) error {
+					prepared = append(prepared, airplay.VideoSize{Width: width, Height: height})
+					return nil
+				},
+			}
+			d, entry := configuredResolutionDaemon(t, io, airplay.VideoSize{Width: 2, Height: 2})
+			ctx, cancel := context.WithCancel(context.Background())
+			entry.cancelFn = cancel
+			workerDone := make(chan struct{})
+			d.streamWorkers.Add(1)
+			go func() {
+				defer close(workerDone)
+				defer d.streamWorkers.Done()
+				defer close(entry.streamDone)
+				d.connectAndStream(ctx, entry, entry.deviceIP, 7000, "")
+			}()
+			t.Cleanup(func() {
+				resumeOnce.Do(func() { close(resume) })
+				cancel()
+				<-workerDone
+				d.streamWorkers.Wait()
+			})
+			select {
+			case <-paused:
+			case <-workerDone:
+				t.Fatal("digest_retry_did_not_reach_second_refresh")
+			case <-time.After(time.Second):
+				t.Fatal("digest_retry_refresh_barrier_timed_out")
+			}
+			key := resolutionAttemptKey{target: entry.deviceIP, attemptID: entry.attemptID}
+			request := Request{Cmd: "disconnect", Target: key.target, AttemptID: key.attemptID, ResolutionFailureAck: true}
+			stopped := make(chan Response, 1)
+			if mode == "explicit_stop" {
+				go func() { stopped <- d.handleDisconnect(request) }()
+			} else {
+				close(endCapture)
+			}
+			await(t, func() bool {
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				owner := d.resolutionRetiring[key]
+				return d.streams[key.target] != entry && owner != nil && owner.entry == entry && ctx.Err() != nil
+			})
+			d.mu.Lock()
+			premature := len(d.resolutionFailures) + len(d.resolutionCompleted)
+			d.mu.Unlock()
+			if premature != 0 {
+				t.Fatal("late_setup_published_before_worker_settlement")
+			}
+			var newer *activeStream
+			var newerGroup *videoCaptureGroup
+			newerCancelled := make(chan struct{}, 1)
+			if mode == "newer_attempt" {
+				newer = resolutionTestEntry(key.target, "B", nil)
+				newer.cancelFn = func() { newerCancelled <- struct{}{} }
+				newerGroup = &videoCaptureGroup{key: normalizedVideoCaptureKey(1280, 720, airplay.VideoCodecH264), broadcast: &airplay.BroadcastCapture{}}
+				newer.captureGroup = newerGroup
+				d.mu.Lock()
+				d.streams[key.target] = newer
+				d.captureGroups[newerGroup.key] = newerGroup
+				d.mu.Unlock()
+			}
+			resumeOnce.Do(func() { close(resume) })
+			<-workerDone
+			d.streamWorkers.Wait()
+			status := d.handleStatus()
+			d.mu.Lock()
+			_, completed := d.resolutionCompleted[key]
+			classified := entry.resolutionFailure
+			d.mu.Unlock()
+			if io.SetupCalls != 2 || io.Refreshes != 2 || len(prepared) != 1 || prepared[0] != (airplay.VideoSize{Width: 2, Height: 2}) {
+				t.Fatal("late_setup_did_not_execute_production_digest_fit", io.SetupCalls, io.Refreshes, prepared)
+			}
+			var acknowledgement Response
+			if mode == "explicit_stop" {
+				acknowledgement = <-stopped
+				if !completed || len(status.ResolutionFailures) != 0 || !acknowledgement.OK || acknowledgement.DisconnectOutcome != DisconnectActiveStopped {
+					t.Fatalf("late_setup_overrode_explicit_stop: completed=%t status=%+v acknowledgement=%+v", completed, status, acknowledgement)
+				}
+				retry := d.handleDisconnect(request)
+				if !retry.OK || retry.DisconnectOutcome != DisconnectAlreadyRetired {
+					t.Fatal("late_setup_explicit_stop_completion_lost", retry)
+				}
+			} else {
+				want := ResolutionFailure{Target: key.target, AttemptID: key.attemptID, Code: "resolution_unsupported"}
+				if !classified || completed || len(status.ResolutionFailures) != 1 || status.ResolutionFailures[0] != want || status.Error != "" {
+					t.Fatalf("late_setup_resolution_failure_lost: classified=%t completed=%t status=%+v", classified, completed, status)
+				}
+				acknowledgement = d.handleDisconnect(request)
+				if !acknowledgement.OK || acknowledgement.DisconnectOutcome != DisconnectFailureAcknowledged || acknowledgement.Target != key.target || acknowledgement.AttemptID != key.attemptID {
+					t.Fatal("late_setup_resolution_failure_not_acknowledged", acknowledgement)
+				}
+			}
+			if newer != nil {
+				d.mu.Lock()
+				unchanged := d.streams[key.target] == newer && newer.captureGroup == newerGroup && d.captureGroups[newerGroup.key] == newerGroup && !newer.resolutionFailure
+				d.mu.Unlock()
+				if !unchanged || len(newerCancelled) != 0 || acknowledgement.State != StateStreaming {
+					t.Fatal("late_setup_changed_newer_attempt", acknowledgement)
+				}
+			}
+			payload := map[string]interface{}{
+				"trace": "late_setup_" + mode, "attempt_id": key.attemptID,
+				"maximum_width": 2, "maximum_height": 2, "setup_calls": io.SetupCalls, "refreshes": io.Refreshes,
+				"prepared_width": prepared[0].Width, "prepared_height": prepared[0].Height,
+				"completed_before_ack": completed, "status": status, "acknowledgement": acknowledgement,
+				"newer_resources_unchanged": newer != nil,
+			}
+			encoded, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fmt.Printf("TRACE_JSON=%s\n", encoded)
+		})
+	}
 }
 
 func TestEncodedResolutionFailureIsDetached(t *testing.T) {
