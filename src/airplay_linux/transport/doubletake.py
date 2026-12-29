@@ -2021,11 +2021,22 @@ class DoubleTakeTransport:
             if stream.daemon is None or not stream.daemon.alive:
                 return _failure(ErrorCode.cleanup_timeout)
             daemon, handle, attempt_id = stream.daemon, stream.handle, stream.attempt_id
-            payload = (
-                EmptyPayload() if attempt_id is None else DisconnectPayload(
-                    attempt_id=attempt_id, resolution_failure_ack=True,
+            if attempt_id is not None:
+                if (
+                    handle is None
+                    or daemon.record.instance_uuid != handle.daemon_instance_uuid
+                    or self._daemons.get(handle.daemon_instance_uuid) is not daemon
+                    or self._streams.get(stream.lease) is not stream
+                ):
+                    return _failure(ErrorCode.cleanup_timeout)
+                original_attempt_id = str(stream.handle.start_operation_id)
+                if original_attempt_id != attempt_id:
+                    return _failure(ErrorCode.cleanup_timeout)
+                payload = DisconnectPayload(
+                    attempt_id=original_attempt_id, resolution_failure_ack=True,
                 )
-            )
+            else:
+                payload = EmptyPayload()
             result = await self._request(
                 daemon, BackendOperation.disconnect, stream.target, payload, context,
                 cleanup=True,
