@@ -808,6 +808,82 @@ async def test_reconnect_completion_rechecks_discovery_even_before_its_notice(ou
 
 
 @pytest.mark.asyncio
+async def test_resolution_refusal_is_terminal_for_current_intent():
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    rig = recovery_rig(mirror_video_policy=policy)
+    before = await start_session(rig, mode=Mode.MIRROR)
+    rig.transport.emit(stream_event(rig, TransportEventKind.failed, payload=FailurePayload(
+        diagnostic=diagnostic(ErrorCode.unsupported_mode),
+    )))
+    await settle(rig)
+    failed = rig.manager.snapshot(before.receiver_id)
+    assert failed.intent_active and failed.transport is TransportState.Failed
+    assert failed.last_error.code is ErrorCode.unsupported_mode
+    assert failed.next_retry_at is None and failed.stream is None
+    assert not failed.cleanup_pending
+    rig.scheduler.advance(300)
+    await settle(rig)
+    assert len(starts(rig)) == 1
+    await rig.manager.dispatch(Retry(receiver_id=before.receiver_id))
+    await settle(rig)
+    assert rig.manager.snapshot(before.receiver_id).transport is TransportState.Streaming
+    assert len(starts(rig)) == 2
+    assert starts(rig)[-1]["mirror_video_policy"] == {"max_size": {"width": 1920, "height": 1080}}
+
+
+@pytest.mark.asyncio
+async def test_resolution_cleanup_timeout_blocks_until_exact_retry():
+    rig = recovery_rig(mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)))
+    before = await start_session(rig, mode=Mode.MIRROR)
+    rig.transport.queue_result("stop_stream", Err(error=diagnostic(ErrorCode.cleanup_timeout)))
+    rig.transport.emit(stream_event(rig, TransportEventKind.failed, payload=FailurePayload(
+        diagnostic=diagnostic(ErrorCode.unsupported_mode),
+    )))
+    await settle(rig)
+    blocked = rig.manager.snapshot(before.receiver_id)
+    assert blocked.cleanup_pending and blocked.stream == before.stream
+    assert blocked.last_error.code is ErrorCode.cleanup_timeout
+    assert blocked.mirror_video_size is None and blocked.next_retry_at is None
+    await rig.manager.dispatch(Retry(receiver_id=before.receiver_id))
+    rig.scheduler.advance(300)
+    await settle(rig)
+    assert len(starts(rig)) == 1
+    await rig.manager.dispatch(RetryCleanup(receiver_id=before.receiver_id))
+    await settle(rig)
+    stopped = rig.manager.snapshot(before.receiver_id)
+    assert not stopped.cleanup_pending and stopped.stream is None
+    assert stopped.transport is TransportState.Failed
+    assert stopped.last_error.code is ErrorCode.unsupported_mode
+    releases = rig.journal.calls("transport.stop_stream")
+    assert len(releases) == 2
+    assert releases[0]["handle"] == releases[1]["handle"]
+    assert releases[1]["handle"]["start_operation_id"] == before.stream.start_operation_id
+    assert len(starts(rig)) == 1
+    await rig.manager.dispatch(Retry(receiver_id=before.receiver_id))
+    await settle(rig)
+    assert len(starts(rig)) == 2
+
+
+@pytest.mark.asyncio
+async def test_capped_initial_cleanup_timeout_blocks_automatic_reacquisition():
+    rig = recovery_rig(mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)))
+    rig.transport.queue_result("start_stream", Err(error=diagnostic(ErrorCode.cleanup_timeout)))
+    rig.discovery.add_target(target())
+    rig.capture.add_physical(physical())
+    await rig.manager.dispatch(Start(receiver_id=target().receiver_id, request=StartRequest(
+        mode=Mode.MIRROR, source=physical(), audio=AudioPolicy(enabled=False),
+    )))
+    await settle(rig)
+    state = rig.manager.snapshot(target().receiver_id)
+    assert state.cleanup_pending and state.next_retry_at is None
+    assert state.last_error.code is ErrorCode.cleanup_timeout
+    rig.scheduler.advance(60)
+    await rig.manager.dispatch(Retry(receiver_id=state.receiver_id))
+    await settle(rig)
+    assert len(starts(rig)) == 1
+
+
+@pytest.mark.asyncio
 async def test_mirror_keeps_its_existing_stream_acceptance_and_audio_contract_on_retry():
     rig = recovery_rig(transport=ContextTransport(ready=False))
     before = await start_session(rig, mode=Mode.MIRROR, audio=True)

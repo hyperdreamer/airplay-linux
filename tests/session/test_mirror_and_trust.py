@@ -10,14 +10,18 @@ from virtual_scenarios import settle as settle_resources
 from airplay_linux.diagnostics import diagnostic
 from airplay_linux.domain.messages import (
     EffectEvent,
+    FailurePayload,
     Forget,
     Pair,
+    Retry,
     RetryAudio,
     RetryRevocation,
     SetMuted,
     Start,
     Stop,
     SubmitPairing,
+    TransportEvent,
+    TransportEventKind,
 )
 from airplay_linux.domain.operations import (
     ChallengeId,
@@ -28,7 +32,10 @@ from airplay_linux.domain.operations import (
     SensitiveText,
     StreamHandle,
 )
-from airplay_linux.domain.resources import AudioPolicy, Err, ErrorCode, Mode, Ok, SessionPhase, StartRequest, TrustState
+from airplay_linux.domain.resources import (
+    AudioPolicy, Err, ErrorCode, MirrorVideoPolicy, Mode, Ok, SessionPhase, Size,
+    StartRequest, TransportState, TrustState,
+)
 from airplay_linux.session.mirror import build_lifecycle_handlers
 from airplay_linux.session.testing import SessionRig
 from airplay_linux.testing.adapters import Deferred
@@ -77,6 +84,95 @@ async def _start_mirror(
         )
     )
     await rig.settle()
+
+
+@pytest.mark.asyncio
+async def test_standalone_mirror_resolution_refusal_releases_exact_lease():
+    from airplay_linux.session.engine import SessionManager
+
+    rig, destination = await _online_rig()
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    rig.deps = replace(rig.deps, mirror_video_policy=policy)
+    for subscription in rig.manager._subscriptions:
+        subscription.close()
+    rig.manager = SessionManager(rig.deps, build_lifecycle_handlers(rig.deps))
+    await _start_mirror(rig, destination, audio=AudioPolicy(enabled=False))
+    before = rig.manager.snapshot(destination.receiver_id)
+    rig.transport.emit(TransportEvent(
+        kind=TransportEventKind.failed, receiver_id=destination.receiver_id, stream=before.stream,
+        endpoint_fingerprint=destination.endpoint_fingerprint,
+        endpoint_generation=destination.endpoint_generation,
+        daemon_instance_uuid=before.stream.daemon_instance_uuid,
+        context=replace(rig.manager.context(destination.receiver_id).operation(),
+                        operation_id=before.stream.start_operation_id,
+                        transport_lease_id=before.stream.lease_id),
+        payload=FailurePayload(diagnostic=diagnostic(ErrorCode.unsupported_mode)),
+    ))
+    await settle_resources(rig)
+    failed = rig.manager.snapshot(destination.receiver_id)
+    assert failed.intent_active and failed.transport is TransportState.Failed
+    assert failed.last_error.code is ErrorCode.unsupported_mode
+    assert failed.next_retry_at is None and not failed.cleanup_pending
+    assert failed.stream is None
+    releases = rig.transport.journal.calls("transport.stop_stream")
+    assert len(releases) == 1
+    assert releases[0]["handle"]["lease_id"] == before.stream.lease_id
+    assert releases[0]["handle"]["start_operation_id"] == before.stream.start_operation_id
+    await rig.manager.dispatch(Retry(receiver_id=destination.receiver_id))
+    await settle_resources(rig)
+    assert rig.manager.snapshot(destination.receiver_id).transport is TransportState.Streaming
+    starts = rig.transport.journal.calls("transport.start_stream")
+    assert len(starts) == 2
+    assert all(call["mirror_video_policy"] == {"max_size": {"width": 1920, "height": 1080}} for call in starts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [None, Size(width=1280, height=720)], ids=["auto", "capped"])
+async def test_mirror_video_size_tracks_only_current_successful_lease(size):
+    from airplay_linux.domain.messages import EmptyPayload, TransportEvent, TransportEventKind
+    from airplay_linux.session.engine import SessionManager
+
+    rig, destination = await _online_rig()
+    if size is not None:
+        rig.deps = replace(rig.deps, mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)))
+        for subscription in rig.manager._subscriptions:
+            subscription.close()
+        rig.manager = SessionManager(rig.deps, build_lifecycle_handlers(rig.deps))
+    completion = Deferred()
+    rig.transport.queue_result("start_stream", completion)
+    await rig.manager.dispatch(Start(receiver_id=destination.receiver_id, request=StartRequest(
+        mode=Mode.MIRROR, source=physical(), audio=AudioPolicy(enabled=False),
+    )))
+    await settle_resources(rig)
+    pending = rig.manager.snapshot(destination.receiver_id)
+    assert pending.mirror_video_size is None
+    stream = StreamHandle(
+        receiver_id=destination.receiver_id, endpoint_generation=destination.endpoint_generation,
+        endpoint_fingerprint=destination.endpoint_fingerprint, backend_stream_id="telemetry-current",
+        daemon_instance_uuid=InstanceId(UUID(int=9)), lease_id=pending.transport_lease_id,
+        start_operation_id=pending.operation_id, video_size=size,
+    )
+    completion.resolve(Ok(value=stream))
+    await settle_resources(rig)
+    assert rig.manager.snapshot(destination.receiver_id).mirror_video_size == size
+    operation = replace(rig.manager.context(destination.receiver_id).operation(), operation_id=stream.start_operation_id)
+    stale = TransportEvent(
+        kind=TransportEventKind.ready, receiver_id=destination.receiver_id, stream=stream,
+        endpoint_fingerprint=stream.endpoint_fingerprint, endpoint_generation=stream.endpoint_generation,
+        daemon_instance_uuid=stream.daemon_instance_uuid, context=operation, payload=EmptyPayload(),
+    )
+    stop = Deferred()
+    rig.transport.queue_result("stop_stream", stop)
+    await rig.manager.dispatch(Stop(receiver_id=destination.receiver_id))
+    await settle_resources(rig)
+    assert rig.manager.snapshot(destination.receiver_id).mirror_video_size is None
+    rig.transport.emit(stale)
+    await settle_resources(rig)
+    assert rig.manager.snapshot(destination.receiver_id).mirror_video_size is None
+    stop.resolve(Ok(value=None))
+    await settle_resources(rig)
+    assert not rig.manager.context(destination.receiver_id)._mirror_ready_by_lease
+    assert rig.manager.snapshot(destination.receiver_id).mirror_video_size is None
 
 
 @pytest.mark.asyncio

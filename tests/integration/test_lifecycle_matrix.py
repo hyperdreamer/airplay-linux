@@ -204,7 +204,8 @@ async def app_factory(tmp_path):
                 adapter.journal = rig.journal
         root = directory or tmp_path / str(len(applications))
         built = await build_runtime(RuntimeConfig(state_root=root / "state",
-                                                  runtime_root=root / "runtime", live=False),
+                                                  runtime_root=root / "runtime", live=False,
+                                                  mirror_video_policy=rig.deps.mirror_video_policy),
                                     {"deps": rig.deps})
         assert isinstance(built, Ok), built
         app = Application(built.value, rig)
@@ -504,6 +505,72 @@ async def delayed_switch(app, before):
         if not stop.resolved:
             stop.resolve(Err(error=diagnostic(ErrorCode.cleanup_timeout)))
         await app.settle()
+
+
+async def test_mirror_policy_survives_composed_lifecycle_continuations(app_factory):
+    policy = MirrorVideoPolicy(max_size=HD)
+    expected = {"max_size": {"width": 1920, "height": 1080}}
+
+    class SizedTransport(AcceptanceTransport):
+        def _new_handle(self, destination, operation):
+            handle = replace(super()._new_handle(destination, operation), video_size=SMALL)
+            self.streams[handle.lease_id] = handle
+            return handle
+
+    def configure(rig):
+        rig.deps = replace(rig.deps, mirror_video_policy=policy)
+
+    app = await app_factory(transport=SizedTransport(), configure=configure)
+    first = await app.start(Mode.MIRROR)
+    assert first.mirror_video_size == SMALL
+    assert app.runtime.deps.mirror_video_policy is policy
+    app.transport.emit(event(app, TransportEventKind.network_lost))
+    await app.settle()
+    assert app.state().mirror_video_size is None
+    await app.retry_tick()
+    assert app.state().mirror_video_size == SMALL
+    await app.send(Retry(receiver_id=first.receiver_id))
+    assert app.state().mirror_video_size == SMALL
+    app.discovery.add_target(target(endpoint_generation=2))
+    await app.settle()
+    assert app.state().mirror_video_size is None
+    await app.retry_tick()
+    assert app.state().stream.endpoint_generation == 2
+    replacement = daemon_record(90)
+
+    async def restart():
+        app.transport.streams.clear()
+        app.transport.daemon_instance_uuid = replacement.instance_uuid
+        return Ok(value=replacement)
+
+    object.__setattr__(app.runtime.deps, "restart_daemon", restart)
+    app.transport.emit(event(app, TransportEventKind.daemon_exit))
+    await app.settle()
+    assert app.state().mirror_video_size == SMALL
+    assert app.state().stream.daemon_instance_uuid == replacement.instance_uuid
+    await app.send(ConfirmSwitch(
+        receiver_id=first.receiver_id, confirmed=True,
+        request=request(Mode.VIRTUAL, destination=target(endpoint_generation=2)),
+    ))
+    virtual = app.state()
+    assert virtual.transport is TransportState.Streaming
+    assert virtual.mirror_video_size is None
+    assert virtual.observed_resolution == HD
+    await app.send(ChangeResolution(receiver_id=first.receiver_id, decision=decision(
+        target(endpoint_generation=2), SMALL,
+    )))
+    assert app.state().mirror_video_size is None
+    assert app.state().observed_resolution == SMALL
+    await app.send(ConfirmSwitch(receiver_id=first.receiver_id, confirmed=True, request=request(Mode.MIRROR)))
+    assert app.state().mirror_video_size == SMALL
+    calls = app.journal.calls("transport.start_stream")
+    assert len(calls) == 8
+    assert [call["mirror_video_policy"] for call in calls] == [
+        expected, expected, expected, expected, expected,
+        {"max_size": None}, {"max_size": None}, expected,
+    ]
+    assert len({call["context"]["operation_id"] for call in calls}) == len(calls)
+    assert len({call["context"]["transport_lease_id"] for call in calls}) == len(calls)
 
 
 async def test_stop_empty_receiver_is_idempotent(app_factory):

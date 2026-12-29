@@ -419,7 +419,10 @@ class DiscoveryEvent:
 @dataclass(frozen=True, kw_only=True)
 class TimerEvent:
     receiver_id: ReceiverId
-    kind: Literal["reconnect", "pairing_expiry", "cleanup_deadline", "local_retry"]
+    kind: Literal[
+        "reconnect", "pairing_expiry", "cleanup_deadline", "local_retry",
+        "credential_report_deadline",
+    ]
     context: OperationContext
 
 

@@ -24,6 +24,7 @@ from airplay_linux.domain.messages import (
     DismissCredentialPrompt,
     DiscoveryEvent,
     EffectEvent,
+    FailurePayload,
     Retry,
     RetryAudio,
     SetMuted,
@@ -39,7 +40,7 @@ from airplay_linux.domain.records import (
     CredentialRecoveryMarker, NoSpawnRetirement, OriginalDaemonIdentity, TerminalReplyRetirement,
 )
 from airplay_linux.domain.relay import (
-    CredentialEffectOwner, CredentialPromptState, CredentialSubmissionSettlement, NoReply, Submitted,
+    CredentialEffectOwner, CredentialPromptState, CredentialSubmissionSettlement, NoReply, RelayStartOptions, Submitted,
 )
 from airplay_linux.domain.ports import ManagerPort
 from airplay_linux.domain.resources import (
@@ -57,9 +58,12 @@ from airplay_linux.domain.resources import (
     TrustState,
 )
 
-from airplay_linux.transport.doubletake import CONNECT_STREAMING_TIMEOUT, CONTROL_TIMEOUT, SOURCE_POLL_INTERVAL
+from airplay_linux.transport.doubletake import (
+    CONNECT_STREAMING_TIMEOUT, CONTROL_TIMEOUT, SOURCE_POLL_INTERVAL, select_target_observation,
+)
 from .cleanup import OrderedCleanup, runtime_for
 from .engine import Handler, ManagerDeps, Route, SessionContext
+from .fencing import accept_transport
 from .pairing import PairingFlow
 
 
@@ -108,6 +112,7 @@ class _PreparedCredential:
     marker: Result[tuple[CredentialRecoveryMarker, OriginalDaemonIdentity]]
     submit: Callable[[OperationContext, DispatchFence], Awaitable[Result]] = field(repr=False)
     command_deadline: float
+    start_options: RelayStartOptions
 
 
 @dataclass
@@ -115,6 +120,7 @@ class _CredentialRun:
     marker: CredentialRecoveryMarker
     context: OperationContext
     command_deadline: float
+    start_options: RelayStartOptions
     reply: Submitted | None = None
     last_status: StatusReply | None = None
     terminal: TerminalReplyRetirement | NoSpawnRetirement | None = None
@@ -124,6 +130,16 @@ class _CredentialRun:
     retired: bool = False
     transport_generation: int = 0
     transport_submitted: bool = False
+    streaming_observed_at: float | None = None
+    verified_ready: StreamHandle | None = None
+    resolution_refused: bool = False
+    report_timer: object | None = None
+    report_expired: bool = False
+
+    def cancel_report_timer(self) -> None:
+        if self.report_timer is not None:
+            self.report_timer.cancel()
+            self.report_timer = None
 
 
 def _credential_runs(ctx: SessionContext) -> dict[OperationId, _CredentialRun]:
@@ -168,6 +184,9 @@ class MirrorLifecycle:
         if isinstance(message, TransportEvent):
             return self._transport_event(ctx, message)
         if isinstance(message, TimerEvent):
+            if message.kind == "credential_report_deadline":
+                self._credential_report_deadline(ctx, message)
+                return True
             if message.kind == "pairing_expiry":
                 return self.pairing.expire(ctx)
             return False
@@ -434,7 +453,10 @@ class MirrorLifecycle:
                 transport=TransportState.Streaming,
                 intent_stage=IntentStage.active,
                 accepted_resolution=None,
+                mirror_video_size=stream.video_size,
             )
+            for submission_id in tuple(ctx.credential_settlements):
+                self._maybe_report_credential_connected(ctx, submission_id)
             if ctx.state.physical_source is None and stream.source_connector is not None:
                 # Desktop capture has no local lease: record the connector the
                 # backend actually captured so the pane can report it.
@@ -499,6 +521,35 @@ class MirrorLifecycle:
             if resource not in runtime.late_resources:
                 runtime.late_resources.append(resource)
         diagnostic_value = error if hasattr(error, "code") else diagnostic(ErrorCode.transport_failed)
+        if (
+            ctx.state.mode is Mode.MIRROR and self.deps.mirror_video_policy.max_size is not None
+            and diagnostic_value.code in (ErrorCode.unsupported_mode, ErrorCode.cleanup_timeout)
+        ):
+            self._refuse_mirror_resolution(ctx)
+            ctx.cancel_timers()
+            ctx.cancel_audio()
+            if diagnostic_value.code is ErrorCode.unsupported_mode and ctx.state.stream is not None:
+                stream = ctx.state.stream
+                operation = replace(ctx.operation(), operation_id=ctx.state.operation_id)
+                ctx.apply(
+                    transport=TransportState.Stopping, cleanup_pending=True,
+                    next_retry_at=None, last_error=diagnostic_value, mirror_video_size=None,
+                    audio=AudioState.Disabled,
+                )
+                ctx.launch(
+                    Route.cleanup, "mirror_failure_stop", operation,
+                    lambda stream=stream, operation=operation: self.deps.transport.stop_stream(stream, operation),
+                    resource=stream,
+                )
+                return
+            uncertain = diagnostic_value.code is ErrorCode.cleanup_timeout
+            ctx.apply(
+                stream=(ctx.state.stream or ctx._mirror_start_handle) if uncertain else None,
+                transport=TransportState.Failed, intent_stage=IntentStage.active,
+                cleanup_pending=uncertain, next_retry_at=None, last_error=diagnostic_value,
+                mirror_video_size=None, audio=AudioState.Disabled,
+            )
+            return
         ctx.apply(
             intent_active=False,
             intent_stage=IntentStage.stopping,
@@ -525,6 +576,9 @@ class MirrorLifecycle:
             return self.pairing.begin_from_backend(ctx)
         if event.kind is TransportEventKind.credential_invalid:
             return self.pairing.mark_invalid_from_backend(ctx)
+        if event.kind is TransportEventKind.ready:
+            self._record_mirror_ready(ctx, event)
+            return True
         if event.kind is TransportEventKind.network_lost:
             ctx.apply(transport=TransportState.Reconnecting, intent_stage=IntentStage.recovering)
             return True
@@ -536,7 +590,15 @@ class MirrorLifecycle:
             ctx.apply(audio=AudioState.Enabled, last_error=None)
             return True
         if event.kind is TransportEventKind.failed:
-            ctx.apply(transport=TransportState.Failed, last_error=diagnostic(ErrorCode.transport_failed))
+            error = event.payload.diagnostic if isinstance(event.payload, FailurePayload) else diagnostic(ErrorCode.transport_failed)
+            if self.deps.mirror_video_policy.max_size is not None:
+                ctx._mirror_start_handle = event.stream
+                if error.code in (ErrorCode.unsupported_mode, ErrorCode.cleanup_timeout):
+                    self._failed_start(ctx, error)
+                else:
+                    ctx.apply(transport=TransportState.Failed, last_error=error)
+            else:
+                ctx.apply(transport=TransportState.Failed, last_error=error)
             return True
         if event.kind is TransportEventKind.stopped:
             # The cleanup route normally receives exact stop acknowledgements;
@@ -545,6 +607,63 @@ class MirrorLifecycle:
             ctx.apply(stream=None, transport=TransportState.Idle, transport_lease_id=None)
             return True
         return True
+
+    def _record_mirror_ready(self, ctx: SessionContext, event: TransportEvent) -> bool:
+        handle, state = event.stream, ctx.state
+        if (
+            state.mode is not Mode.MIRROR or not state.intent_active or not state.online
+            or state.cleanup_pending or not isinstance(handle, StreamHandle)
+            or state.target is None or handle.start_operation_id != state.operation_id
+            or event.context.trust_generation != state.trust_generation
+            or not accept_transport(replace(state, stream=handle), event)
+            or (state.stream is not None and state.stream != handle)
+        ):
+            return False
+        request = ctx.credential_request
+        if request is not None and (
+            request.target != state.target or request.receiver_id != handle.receiver_id
+            or request.owner_lease != handle.lease_id
+            or request.start_operation_id != handle.start_operation_id
+            or request.daemon_instance_uuid != handle.daemon_instance_uuid
+            or request.endpoint_generation != handle.endpoint_generation
+            or request.session_generation != state.session_generation
+        ):
+            return False
+        maximum = self.deps.mirror_video_policy.max_size
+        if maximum is not None and (
+            handle.video_size is None or handle.video_size.width > maximum.width
+            or handle.video_size.height > maximum.height
+        ):
+            return False
+        runs = _credential_runs(ctx)
+        current = ctx.state.credential_prompt
+        if current is not None and current.submission_id in runs:
+            settlement = ctx.credential_settlements.get(current.submission_id)
+            run = runs[current.submission_id]
+            if (
+                settlement is not None and settlement.owner.owner_lease == handle.lease_id
+                and (run.resolution_refused or run.report_expired)
+            ):
+                return False
+        ctx._mirror_ready_by_lease[handle.lease_id] = handle
+        for submission_id in tuple(ctx.credential_settlements):
+            self._maybe_report_credential_connected(ctx, submission_id)
+        return True
+
+    def _refuse_mirror_resolution(self, ctx: SessionContext) -> None:
+        ctx._mirror_ready_by_lease.clear()
+        for submission_id, settlement in tuple(ctx.credential_settlements.items()):
+            if settlement.owner.start_operation_id != ctx.state.operation_id:
+                continue
+            run = _credential_runs(ctx).get(submission_id)
+            if run is None:
+                continue
+            run.resolution_refused = True
+            run.streaming_observed_at = None
+            run.verified_ready = None
+            run.cancel_report_timer()
+            ctx.credential_settlements[submission_id] = replace(settlement, report_suppressed=True)
+        ctx.apply(credential_prompt=None, mirror_video_size=None)
 
     # -- credential relay -------------------------------------------------
 
@@ -563,14 +682,25 @@ class MirrorLifecycle:
                     if prompt.submission_id in ctx.credential_settlements:
                         settlement = ctx.credential_settlements[prompt.submission_id]
                         ctx.credential_settlements[prompt.submission_id] = replace(settlement, report_suppressed=True)
+                        run = _credential_runs(ctx).get(prompt.submission_id)
+                        if run is not None:
+                            run.cancel_report_timer()
+                            run.streaming_observed_at = None
+                            run.verified_ready = None
                     ctx.apply(credential_prompt=None)
                 self.deps.transport.dismiss_credential_prompt(request.target, event.context)
             return True
         if previous == request:
             return True
+        ctx._mirror_start_handle = event.stream
         for submission_id, settlement in tuple(ctx.credential_settlements.items()):
             if settlement.owner.start_operation_id == request.start_operation_id:
                 ctx.credential_settlements[submission_id] = replace(settlement, report_suppressed=True)
+                run = _credential_runs(ctx).get(submission_id)
+                if run is not None:
+                    run.cancel_report_timer()
+                    run.streaming_observed_at = None
+                    run.verified_ready = None
         ctx.credential_request = request
         ctx.credential_request_ended = False
         ctx.dismissed_credential_prompt_id = None
@@ -596,6 +726,11 @@ class MirrorLifecycle:
         if prompt.submission_id in ctx.credential_settlements:
             settlement = ctx.credential_settlements[prompt.submission_id]
             ctx.credential_settlements[prompt.submission_id] = replace(settlement, report_suppressed=True)
+            run = _credential_runs(ctx).get(prompt.submission_id)
+            if run is not None:
+                run.cancel_report_timer()
+                run.streaming_observed_at = None
+                run.verified_ready = None
         request = prompt.request
         context = OperationContext(
             operation_id=request.start_operation_id, session_generation=request.session_generation,
@@ -645,7 +780,10 @@ class MirrorLifecycle:
                     request.target, value, context, dispatch_fence=dispatch_fence,
                 )
 
-            return Ok(value=_PreparedCredential(marker=marker, submit=submit, command_deadline=command_deadline))
+            return Ok(value=_PreparedCredential(
+                marker=marker, submit=submit, command_deadline=command_deadline,
+                start_options=request.start_options,
+            ))
 
         ctx.launch(Route.mirror, "credential_prepare", operation, prepare, credential_owner=owner)
 
@@ -722,6 +860,7 @@ class MirrorLifecycle:
             run = _CredentialRun(
                 marker=marker, context=context,
                 command_deadline=prepared.command_deadline,
+                start_options=prepared.start_options,
                 transport_generation=marker.marker_generation,
             )
             runs[event.operation_id] = run
@@ -798,6 +937,17 @@ class MirrorLifecycle:
             outcome = event.result.value.outcome
             if isinstance(outcome, Submitted):
                 run.reply = outcome
+                if run.start_options.mirror_video_policy.max_size is not None:
+                    start_context = replace(run.context, operation_id=owner.start_operation_id)
+
+                    def fire():
+                        ctx.enqueue(TimerEvent(
+                            receiver_id=owner.receiver_id, kind="credential_report_deadline", context=start_context,
+                        ))
+
+                    run.report_timer = self.deps.scheduler.call_at(
+                        outcome.reply_at + CONNECT_STREAMING_TIMEOUT, fire,
+                    )
                 if outcome.post_dispatch_error is not None:
                     ctx.credential_settlements[submission_id] = replace(settlement, phase="cleanup")
                     self._credential_error(ctx, settlement, outcome.post_dispatch_error)
@@ -822,6 +972,10 @@ class MirrorLifecycle:
         if kind == "credential_status":
             result = event.result.value.result
             ctx.credential_settlements[submission_id] = replace(settlement, read_id=None)
+            if run.resolution_refused:
+                if run.terminal is None:
+                    self._credential_terminal(ctx, submission_id, "absent")
+                return True
             deadline = run.reply.reply_at + CONNECT_STREAMING_TIMEOUT
             if isinstance(result, Err):
                 if result.error.code is ErrorCode.cleanup_timeout and self.deps.clock.now() >= deadline and run.last_status is not None:
@@ -837,7 +991,10 @@ class MirrorLifecycle:
                 self._credential_error(ctx, settlement, ErrorCode.transport_failed)
                 self._credential_finished(ctx, submission_id)
                 return True
-            rows = tuple(row for row in status.streams if row.target == owner.target.canonical_host)
+            selected = select_target_observation(status, owner.target.canonical_host, run.start_options.attempt_id)
+            if selected.matching_failures:
+                self._refuse_mirror_resolution(ctx)
+            rows = selected.exact_rows
             if len(rows) > 1:
                 ctx.credential_settlements[submission_id] = replace(settlement, read_id=None, phase="cleanup")
                 self._credential_error(ctx, settlement, ErrorCode.transport_failed)
@@ -847,6 +1004,8 @@ class MirrorLifecycle:
             elif not rows:
                 self._credential_terminal(ctx, submission_id, "absent")
             elif rows[0].state == "streaming":
+                run.streaming_observed_at = self.deps.clock.now()
+                self._maybe_report_credential_connected(ctx, submission_id)
                 self._credential_terminal(ctx, submission_id, "streaming")
             elif self.deps.clock.now() >= deadline:
                 self._credential_terminal(ctx, submission_id, "not_streaming_at_deadline")
@@ -859,7 +1018,8 @@ class MirrorLifecycle:
             if isinstance(event.result, Err):
                 if kind != "credential_transition":
                     run.retirement_failed = True
-                ctx.apply(last_error=event.result.error)
+                if not (run.resolution_refused and event.result.error.code is ErrorCode.stale_event):
+                    ctx.apply(last_error=event.result.error)
             else:
                 if kind == "credential_transition":
                     run.release_pending_required = False
@@ -895,12 +1055,16 @@ class MirrorLifecycle:
                         )
                         return True
                 run.transport_generation = settlement.marker_generation
+                self._maybe_report_credential_connected(ctx, submission_id)
                 if run.marker.state == "release_pending":
                     self._credential_report(ctx, settlement, report="outcome_unknown")
                 elif isinstance(run.terminal, TerminalReplyRetirement):
-                    self._credential_report(
-                        ctx, settlement, report="connected" if run.terminal.target_observation == "streaming" else "not_observed_streaming",
-                    )
+                    if run.start_options.mirror_video_policy.max_size is None:
+                        self._credential_report(
+                            ctx, settlement, report="connected" if run.terminal.target_observation == "streaming" else "not_observed_streaming",
+                        )
+                    elif run.terminal.target_observation != "streaming":
+                        self._credential_report(ctx, settlement, report="not_observed_streaming")
             self.cleanup._enqueue_recheck(ctx)
             return True
         return True
@@ -923,6 +1087,75 @@ class MirrorLifecycle:
             if runtime.context is not None and settlement.stop_operation_id == runtime.context.operation_id:
                 self._mark_credential_release_pending(ctx, submission_id)
 
+    def _maybe_report_credential_connected(
+        self, ctx: SessionContext, submission_id: OperationId,
+    ) -> None:
+        run = _credential_runs(ctx).get(submission_id)
+        settlement = ctx.credential_settlements.get(submission_id)
+        prompt = ctx.state.credential_prompt
+        if run is None or settlement is None or prompt is None:
+            return
+        if run.start_options.mirror_video_policy.max_size is None or run.verified_ready is not None:
+            return
+        if run.reply is None or run.streaming_observed_at is None or not run.retired:
+            return
+        deadline = run.reply.reply_at + CONNECT_STREAMING_TIMEOUT
+        if run.streaming_observed_at >= deadline or self.deps.clock.now() >= deadline:
+            return
+        if (
+            run.resolution_refused or run.report_expired or settlement.report_suppressed
+            or run.transition_pending or run.transport_generation != settlement.marker_generation
+            or prompt.challenge.challenge_id != settlement.owner.challenge_id
+            or prompt.submission_id != submission_id or prompt.report is not None
+        ):
+            return
+        ready = ctx._mirror_ready_by_lease.get(settlement.owner.owner_lease)
+        if ready is None:
+            return
+        owner = settlement.owner
+        if (
+            ctx.state.receiver_id != owner.receiver_id or ctx.state.target != owner.target
+            or ctx.state.target is None
+            or ctx.state.target.endpoint_fingerprint != owner.endpoint_fingerprint
+            or ctx.state.target.endpoint_generation != owner.endpoint_generation
+            or ctx.state.operation_id != owner.start_operation_id
+            or ctx.state.session_generation != owner.session_generation
+            or ctx.state.trust_generation != owner.trust_generation
+            or ctx.state.transport_lease_id != owner.owner_lease
+            or ready.receiver_id != owner.receiver_id
+            or ready.endpoint_fingerprint != owner.endpoint_fingerprint
+            or ready.endpoint_generation != owner.endpoint_generation
+            or ready.start_operation_id != owner.start_operation_id
+            or ready.daemon_instance_uuid != owner.daemon_instance_uuid
+            or ready.lease_id != owner.owner_lease or ctx.state.stream != ready
+        ):
+            return
+        self._credential_report(ctx, settlement, report="connected")
+        run.verified_ready = ready
+
+    def _credential_report_deadline(self, ctx: SessionContext, event: TimerEvent) -> None:
+        if (
+            not ctx._manager._context_current(ctx.state, event.context)
+            or event.context.trust_generation != ctx.state.trust_generation
+        ):
+            return
+        for submission_id, settlement in tuple(ctx.credential_settlements.items()):
+            run = _credential_runs(ctx).get(submission_id)
+            if (
+                run is None or run.start_options.mirror_video_policy.max_size is None
+                or run.reply is None or run.report_expired or run.verified_ready is not None
+                or settlement.report_suppressed
+                or not ctx._manager._credential_owner_current(ctx.state, settlement.owner, None)
+                or self.deps.clock.now() < run.reply.reply_at + CONNECT_STREAMING_TIMEOUT
+            ):
+                continue
+            run.report_expired = True
+            run.streaming_observed_at = None
+            run.verified_ready = None
+            run.cancel_report_timer()
+            ctx._mirror_ready_by_lease.pop(settlement.owner.owner_lease, None)
+            self._credential_report(ctx, settlement, report="not_observed_streaming")
+
     def _credential_report(self, ctx, settlement, *, state=None, report=None):
         prompt = ctx.state.credential_prompt
         if settlement.report_suppressed or prompt is None or prompt.challenge.challenge_id != settlement.owner.challenge_id:
@@ -932,9 +1165,16 @@ class MirrorLifecycle:
             changes["state"] = state
         if report is not None:
             changes["report"] = report
-        ctx.apply(credential_prompt=replace(prompt, **changes))
+            run = _credential_runs(ctx).get(settlement.submission_id)
+            if run is not None:
+                run.cancel_report_timer()
+        if any(getattr(prompt, name) != value for name, value in changes.items()):
+            ctx.apply(credential_prompt=replace(prompt, **changes))
 
     def _credential_error(self, ctx, settlement, code):
+        run = _credential_runs(ctx).get(settlement.submission_id)
+        if run is not None:
+            run.cancel_report_timer()
         prompt = ctx.state.credential_prompt
         if (
             not settlement.report_suppressed and prompt is not None

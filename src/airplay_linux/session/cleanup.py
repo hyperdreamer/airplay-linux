@@ -41,6 +41,7 @@ from airplay_linux.domain.resources import (
     Err,
     ErrorCode,
     IntentStage,
+    Mode,
     Ok,
     PhysicalMonitorSource,
     Result,
@@ -440,6 +441,19 @@ class OrderedCleanup:
     def _retry(self, ctx: SessionContext) -> None:
         runtime = runtime_for(ctx)
         if not runtime.active:
+            if (
+                ctx.state.mode is Mode.MIRROR and ctx.state.intent_active and ctx.state.cleanup_pending
+                and ctx.state.last_error is not None and ctx.state.last_error.code is ErrorCode.cleanup_timeout
+            ):
+                stream = ctx.state.stream
+                if stream is not None and not runtime.transport_inflight:
+                    runtime.transport_inflight = True
+                    operation = replace(ctx.operation(), operation_id=ctx.state.operation_id)
+                    ctx.launch(
+                        Route.cleanup, "mirror_failure_stop", operation,
+                        lambda: self.deps.transport.stop_stream(stream, operation), resource=stream,
+                    )
+                return
             # A caller may retry a durable cleanup snapshot restored without the
             # ephemeral runtime.  Starting a new transaction is safe and does
             # not need another generation when the snapshot already says stop.
@@ -545,6 +559,12 @@ class OrderedCleanup:
             return
         runtime.transport_inflight = True
         runtime.stopped_stream = stream
+        if any(
+            effect.receiver_id == ctx.state.receiver_id and effect.name == "mirror_failure_stop"
+            and effect.resource == stream
+            for effect in (*ctx._manager._effects.values(), *ctx._manager._completed_effects.values())
+        ):
+            return
         ctx.apply(transport=TransportState.Stopping)
         ctx.launch(
             Route.cleanup,
@@ -681,6 +701,20 @@ class OrderedCleanup:
                 return False
 
         runtime = runtime_for(ctx)
+        if kind == "mirror_failure_stop":
+            runtime.transport_inflight = False
+            if runtime.active:
+                kind = "transport_stop"
+            else:
+                if isinstance(message.result, Err):
+                    ctx.apply(cleanup_pending=True, last_error=message.result.error)
+                elif ctx.state.stream == message.resource:
+                    ctx.apply(
+                        stream=None, cleanup_pending=False, transport=TransportState.Failed,
+                        intent_stage=IntentStage.active, mirror_video_size=None,
+                        last_error=diagnostic(ErrorCode.unsupported_mode, ctx.state.receiver_id),
+                    )
+                return True
         if kind == "credential_handoff":
             runtime.handoff_inflight = False
             stream = message.result.value if isinstance(message.result, Ok) else None

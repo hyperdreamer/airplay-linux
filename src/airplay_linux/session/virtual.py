@@ -734,6 +734,8 @@ class VirtualLifecycle(MirrorLifecycle):
                     or not accept_transport(replace(ctx.state, stream=handle), event)
                 ):
                     return True
+                if ctx.state.mode is Mode.MIRROR and not self._record_mirror_ready(ctx, event):
+                    return True
                 if ctx.state.stream is None:
                     # A real transport can emit ready inside start_stream. Hold
                     # the proof until the acquisition returns the exact handle.
