@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -15,6 +16,21 @@ from airplay_linux.backend.contract import BackendSource, StatusReply, decode_st
 
 
 PATCHES = Path(__file__).parents[2] / "vendor" / "doubletake"
+EXPECTED_PATCHES = {
+    "0001-capture-report-selected-source.patch": "622ecded534be335557b61332cd66d57cecfdea869abc00f5e58f6f75a84d687",
+    "0002-status-report-selected-source.patch": "0927e2d24abf63f413441a3a291c545288eb09e7b3dca102d3f328bb4b764dc7",
+    "0003-capability-tokens.patch": "482e7ec85940b35381686730ae248b491065bfc66d28ec449b62717e0d803567",
+    "0004-target-volume.patch": "d5d3359c93fcaf408e7495053de029194c47c193b5e1bf1a33d2466eafaae5c5",
+}
+
+
+def patch_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def assert_legacy_patch_hashes() -> None:
+    for name, digest in EXPECTED_PATCHES.items():
+        assert patch_sha256(PATCHES / name) == digest, name
 
 
 def test_carried_patch_chain_is_parseable() -> None:
@@ -28,6 +44,34 @@ def test_carried_patch_chain_is_parseable() -> None:
             check=False,
         )
         assert result.returncode == 0, f"{patch.name}: {result.stderr}"
+
+
+def test_target_resolution_patch_executes_carried_contract() -> None:
+    assert_legacy_patch_hashes()
+    patch = PATCHES / "0005-target-resolution.patch"
+    assert patch.is_file(), "target-resolution producer patch is required"
+
+    from tests.backend.carried_target_resolution_proof import (
+        _resolution_postimages,
+        carried_target_resolution_traces,
+    )
+
+    resolution_sources = _resolution_postimages(source_root=PATCHES.parents[1])
+    assert '[]string{"capabilities-v1", "status-source", "status-source-complete", "target-volume", "target-resolution"}' in resolution_sources["cmd/doubletake/main.go"]
+    assert resolution_sources["internal/airplay/mirror.go"].count("fitted, err := FitVideoSize(candidate, cfg.MaxResolution)") == 1
+    assert resolution_sources["internal/daemon/daemon.go"].count("streamCfg.MaxResolution = copyVideoSize(entry.maxResolution)") == 1
+    assert resolution_sources["internal/daemon/resolution.go"].count("d.resolutionCompleted[key] = completion") == 1
+    disconnect = resolution_sources["internal/daemon/daemon.go"].split("func (d *Daemon) handleDisconnect(request Request)",1)[1]
+    assert disconnect.index("d.handleAttemptDisconnect(request)") < disconnect.index("d.streams[req.Target]")
+    traces = carried_target_resolution_traces()
+    assert {item["trace"] for item in traces} >= {
+        "fit_landscape", "fit_portrait", "fit_small_rejected", "fit_odd_candidate",
+        "auto_identity_odd_candidate", "refresh_preserves_cap", "fallback_preserves_cap",
+        "digest_preserves_cap", "active_stopped", "failure_acknowledged",
+        "already_retired", "attempt_mismatch", "lost_reply_newer_attempt",
+        "changed_fitted_key", "status_actual_size", "disconnect_outcomes", "cleanup_timeout_retry",
+    }
+    assert_legacy_patch_hashes()
 
 
 def test_complete_token_requires_complete_producer(tmp_path) -> None:
@@ -192,32 +236,40 @@ def test_producer_proof_reports_missing_go_with_git_available(tmp_path) -> None:
     assert shutil.which("git", path=path) is not None
     assert shutil.which("go", path=path) is None
 
-    test_file = Path(__file__).resolve()
+    child_nodes = (
+        "tests/backend/test_carried_source_patch.py::test_carried_patch_chain_is_parseable",
+        "tests/backend/test_carried_source_patch.py::test_complete_token_requires_complete_producer",
+        "tests/backend/test_carried_source_patch.py::test_target_volume_patch_executes_carried_contract",
+        "tests/backend/test_carried_target_resolution_patch.py::test_target_resolution_patch_executes_carried_contract",
+    )
+    repository = PATCHES.parents[1]
+    environment = {**os.environ, "PATH": path, "PYTHONDONTWRITEBYTECODE": "1"}
+    collection = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", *child_nodes],
+        cwd=repository, env=environment, capture_output=True, text=True,
+        timeout=60, check=False,
+    )
+    collected = tuple(
+        line.strip() for line in collection.stdout.splitlines()
+        if line.strip().startswith("tests/") and "::" in line
+    )
+    assert collection.returncode == 0, collection.stdout + collection.stderr
+    assert collected == child_nodes, (child_nodes, collected, collection.stdout)
     result = subprocess.run(
-        [
-            sys.executable, "-m", "pytest",
-            f"{test_file}::test_carried_patch_chain_is_parseable",
-            f"{test_file}::test_complete_token_requires_complete_producer",
-            f"{test_file}::test_target_volume_patch_executes_carried_contract",
-            "--basetemp", str(tmp_path / "pytest"),
-            "-q", "-rA", "--tb=short", "--color=no",
-        ],
-        cwd=PATCHES.parents[1],
-        env={**os.environ, "PATH": path},
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
+        [sys.executable, "-m", "pytest", *child_nodes,
+         "--basetemp", str(tmp_path / "pytest"),
+         "-q", "-rA", "--tb=short", "--color=no"],
+        cwd=repository, env=environment, capture_output=True, text=True,
+        timeout=60, check=False,
     )
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
-    assert "Go toolchain is required" in output, output
-    assert "Install Go" in output, output
-    assert "PATH" in output, output
+    assert "3 failed, 1 passed" in output, output
+    assert output.count("Go toolchain is required") >= 3, output
+    assert "Install Go" in output and "PATH" in output, output
     assert "FileNotFoundError" not in output, output
-    assert "2 failed, 1 passed" in output, output
-    assert output.count("Go toolchain is required") >= 2, output
-    assert "PASSED tests/backend/test_carried_source_patch.py::test_carried_patch_chain_is_parseable" in output, output
+    assert f"PASSED {child_nodes[0]}" in output, output
+    assert all(f"FAILED {node}" in output for node in child_nodes[1:]), output
 
 
 def _volume_postimages() -> dict[str, str]:
@@ -335,7 +387,10 @@ def _volume_proof_files(sources: dict[str, str]) -> dict[str, str]:
     assert "sink, published := d.publishStreamSessionLocked(entry, target, session, client, broadcast)" in connect
     assert "session.InitialAudioLevel()" not in connect and "d.maybeStartAudio(entry)" in connect
     assert "audioCapture.Stop()" not in connect
-    assert '"target-volume"}' in sources["cmd/doubletake/main.go"]
+    assert (
+        '[]string{"capabilities-v1", "status-source", "status-source-complete", "target-volume"}' in sources["cmd/doubletake/main.go"]
+        or '[]string{"capabilities-v1", "status-source", "status-source-complete", "target-volume", "target-resolution"}' in sources["cmd/doubletake/main.go"]
+    )
     assert cli.index("if parseErr != nil") < cli.index("daemonclient.New(")
     assert "decodeControlRequest(dec)" in _go_declarations(daemon, "func (d *Daemon) handleConn(")
     airplay_code = _go_declarations(client,
@@ -447,6 +502,7 @@ func ProofSetupWithConfig(cfg StreamConfig, exchange func([]byte)([]byte,error))
 type SourceInfo struct { Type uint32 `json:"type"`; Width int `json:"width"`; Height int `json:"height"`; X int `json:"x"`; Y int `json:"y"`; HasPosition bool `json:"has_position"` }
 type BroadcastSink struct{}
 func (*BroadcastSink) Close() {}
+func (*BroadcastSink) AsCapture() *ScreenCapture { return &ScreenCapture{} }
 type BroadcastCapture struct { Sinks int }
 func (b *BroadcastCapture) AddSink() *BroadcastSink { b.Sinks++;return &BroadcastSink{} }
 type ScreenCapture struct{}

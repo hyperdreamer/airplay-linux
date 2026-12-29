@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from tests.backend.test_carried_source_patch import PATCHES, assert_legacy_patch_hashes
+
+
+def one_trace(name: str) -> dict[str, object]:
+    from tests.backend.carried_target_resolution_proof import carried_target_resolution_traces
+
+    configured = os.environ.get("AIRPLAY_RESOLUTION_PROOF_ROOT")
+    proof_root = Path(configured) if configured else None
+    configured_source = os.environ.get("AIRPLAY_RESOLUTION_SOURCE_ROOT")
+    source_root = Path(configured_source) if configured_source else None
+    matches = [
+        item
+        for item in carried_target_resolution_traces(proof_root, source_root=source_root)
+        if item["trace"] == name
+    ]
+    assert len(matches) == 1, (name, matches)
+    return matches[0]
+
+
+def test_target_resolution_patch_executes_carried_contract() -> None:
+    assert_legacy_patch_hashes()
+    patch = PATCHES / "0005-target-resolution.patch"
+    assert patch.is_file(), "target-resolution producer patch is required"
+
+    from tests.backend.carried_target_resolution_proof import carried_target_resolution_traces
+
+    traces = carried_target_resolution_traces()
+    assert {item["trace"] for item in traces} >= {
+        "fit_landscape",
+        "fit_portrait",
+        "fit_small_rejected",
+        "fit_odd_candidate",
+        "auto_identity_odd_candidate",
+        "refresh_preserves_cap",
+        "fallback_preserves_cap",
+        "digest_preserves_cap",
+        "active_stopped",
+        "failure_acknowledged",
+        "already_retired",
+        "attempt_mismatch",
+        "lost_reply_newer_attempt",
+        "changed_fitted_key",
+        "status_actual_size",
+        "disconnect_outcomes",
+        "cleanup_timeout_retry",
+    }
+    assert_legacy_patch_hashes()
+
+
+def test_refresh_preserves_cap_trace() -> None:
+    trace = one_trace("refresh_preserves_cap")
+    assert trace["attempt_id"] == trace["expected_attempt_id"]
+    assert trace["effective_width"] <= trace["maximum_width"]
+
+
+def test_fallback_preserves_cap_trace() -> None:
+    trace = one_trace("fallback_preserves_cap")
+    assert trace["attempt_id"] == trace["expected_attempt_id"]
+    assert trace["effective_width"] <= trace["maximum_width"]
+
+
+def test_digest_preserves_cap_trace() -> None:
+    trace = one_trace("digest_preserves_cap")
+    assert trace["attempt_id"] == trace["expected_attempt_id"]
+    assert trace["digest_effective_width"] <= trace["maximum_width"]
+
+
+def test_changed_fitted_key_refuses_old_group_trace() -> None:
+    trace = one_trace("changed_fitted_key")
+    assert trace["old_group_id"] != trace["new_group_id"]
+    assert trace["unaffected_member_group_id"] == trace["old_group_id"]
+
+
+def test_lost_reply_newer_attempt_trace() -> None:
+    trace = one_trace("lost_reply_newer_attempt")
+    assert trace["disconnect_outcome"] == "already_retired"
+    assert trace["active_attempt_id"] == trace["newer_attempt_id"]
+    assert trace["newer_resources_unchanged"] is True
+
+
+def test_unknown_attempt_mismatch_trace() -> None:
+    trace = one_trace("unknown_attempt")
+    assert trace["disconnect_outcome"] == "attempt_mismatch"
+    assert trace["newer_resources_unchanged"] is True
+
+
+def test_status_actual_size_trace() -> None:
+    trace = one_trace("status_actual_size")
+    assert trace["source_width"] == 1920
+    assert trace["source_height"] == 1080
+    assert trace["effective_width"] == 1000
+    assert trace["effective_height"] == 562
+    assert trace["video_width"] == 996
+    assert trace["video_height"] == 560
+    assert trace["video_width"] <= trace["effective_width"]
+    assert trace["video_height"] <= trace["effective_height"]
+
+
+def test_disconnect_outcome_traces_are_exact() -> None:
+    expected = [
+        (True, "active_stopped", "00000000-0000-4000-8000-000000000001"),
+        (True, "failure_acknowledged", "00000000-0000-4000-8000-000000000001"),
+        (True, "already_retired", "00000000-0000-4000-8000-000000000001"),
+        (False, "attempt_mismatch", "00000000-0000-4000-8000-000000000001"),
+    ]
+    trace = one_trace("disconnect_outcomes")
+    assert len(trace["outcomes"]) == len(expected)
+    for envelope, (ok, outcome, attempt_id) in zip(trace["outcomes"], expected, strict=True):
+        assert envelope["ok"] is ok
+        assert envelope["disconnect_outcome"] == outcome
+        assert envelope["target"] == "192.0.2.10"
+        assert envelope["attempt_id"] == attempt_id
+
+
+def test_resolution_failure_trace_is_published_after_cleanup() -> None:
+    trace = one_trace("failure_published_after_cleanup")
+    assert trace["cleanup_finished"] is True
+    assert trace["failure_code"] == "resolution_unsupported"
+    assert trace["attempt_id"] == "00000000-0000-4000-8000-000000000001"
+    assert trace["status"]["resolution_failures"] == [{
+        "target": "192.0.2.10",
+        "attempt_id": "00000000-0000-4000-8000-000000000001",
+        "code": "resolution_unsupported",
+    }]
+
+
+def test_resolution_fixtures_match_producer_envelopes() -> None:
+    import json
+
+    streaming = json.loads((PATCHES.parents[1] / "tests/fixtures/backend/status-target-resolution-streaming.json").read_text())
+    failure = json.loads((PATCHES.parents[1] / "tests/fixtures/backend/status-target-resolution-failure.json").read_text())
+    outcomes = json.loads((PATCHES.parents[1] / "tests/fixtures/backend/disconnect-target-resolution-outcomes.json").read_text())
+
+    status_trace = one_trace("status_actual_size")
+    failure_trace = one_trace("failure_published_after_cleanup")
+    outcome_trace = one_trace("disconnect_outcomes")
+    assert streaming == status_trace["status"]
+    assert failure == failure_trace["status"]
+    assert outcomes == outcome_trace["outcomes"]
+    assert streaming["streams"][0]["effective_width"] == status_trace["effective_width"]
+    assert streaming["streams"][0]["video_width"] == status_trace["video_width"]
+    assert failure["resolution_failures"][0]["code"] == failure_trace["failure_code"]

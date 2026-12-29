@@ -1,0 +1,2186 @@
+diff --git a/cmd/doubletake-ctl/main.go b/cmd/doubletake-ctl/main.go
+--- a/cmd/doubletake-ctl/main.go
++++ b/cmd/doubletake-ctl/main.go
+@@ -8,6 +8,7 @@
+ 	"strconv"
+ 	"strings"
+ 
++	"doubletake/internal/airplay"
+ 	"doubletake/internal/daemon"
+ 	"doubletake/internal/daemon/daemonclient"
+ )
+@@ -36,6 +37,8 @@
+ 		parsed, parseErr = parseConnectArgs(args[1:])
+ 	case "volume", "audio":
+ 		parsed, parseErr = parseAudioArgs(args)
++	case "disconnect":
++		parsed, parseErr = parseDisconnectArgs(args[1:])
+ 	}
+ 	if parseErr != nil {
+ 		fmt.Fprintln(os.Stderr, parseErr)
+@@ -54,7 +57,7 @@
+ 	case "devices":
+ 		resp, err = client.Devices()
+ 	case "connect":
+-		resp, err = client.ConnectWithAudio(parsed.Target, 0, parsed.Pin, parsed.Audio, parsed.Volume)
++		resp, err = client.ConnectWithOptions(parsed.Target, 0, parsed.Pin, parsed.Audio, parsed.Volume, parsed.MaxResolution, parsed.AttemptID)
+ 	case "volume":
+ 		resp, err = client.Volume(*parsed.Volume, parsed.Target)
+ 	case "audio":
+@@ -66,8 +69,10 @@
+ 		}
+ 		resp, err = client.Connect("", 0, args[1])
+ 	case "disconnect":
+-		if len(args) >= 2 {
+-			resp, err = client.DisconnectTarget(args[1])
++		if parsed.AttemptID != "" {
++			resp, err = client.DisconnectAttempt(parsed.Target, parsed.AttemptID, parsed.ResolutionFailureAck)
++		} else if parsed.Target != "" {
++			resp, err = client.DisconnectTarget(parsed.Target)
+ 		} else {
+ 			resp, err = client.Disconnect()
+ 		}
+@@ -120,45 +125,121 @@
+ 	return percent, nil
+ }
+ 
++func parseMaxResolution(value string) (*airplay.VideoSize, error) {
++	invalid := fmt.Errorf("max resolution must be WIDTHxHEIGHT")
++	parts := strings.Split(value, "x")
++	if len(parts) != 2 {
++		return nil, invalid
++	}
++	parseDimension := func(value string) (int, bool) {
++		if len(value) == 0 || len(value) > 19 {
++			return 0, false
++		}
++		for index := range value {
++			if value[index] < '0' || value[index] > '9' {
++				return 0, false
++			}
++		}
++		parsed, err := strconv.Atoi(value)
++		return parsed, err == nil
++	}
++	width, widthOK := parseDimension(parts[0])
++	height, heightOK := parseDimension(parts[1])
++	if !widthOK || !heightOK {
++		return nil, invalid
++	}
++	size := airplay.VideoSize{Width: width, Height: height}
++	if airplay.ValidateVideoSize(size) != nil {
++		return nil, invalid
++	}
++	return &size, nil
++}
++
++func validCtlAttemptID(value string) bool {
++	if len(value) < 1 || len(value) > 128 {
++		return false
++	}
++	isAlphaNumeric := func(char byte) bool {
++		return char >= 'A' && char <= 'Z' || char >= 'a' && char <= 'z' || char >= '0' && char <= '9'
++	}
++	if !isAlphaNumeric(value[0]) {
++		return false
++	}
++	for index := 1; index < len(value); index++ {
++		char := value[index]
++		if !isAlphaNumeric(char) && char != '.' && char != '_' && char != '-' {
++			return false
++		}
++	}
++	return true
++}
++
+ func parseConnectArgs(args []string) (daemon.Request, error) {
+ 	req := daemon.Request{Cmd: "connect"}
+ 	invalid := fmt.Errorf("invalid connect arguments")
+-	i := 0
++	index := 0
+ 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+ 		if args[0] == "" {
+ 			return req, invalid
+ 		}
+ 		req.Target = args[0]
+-		i++
+-	}
++		index++
++	}
++	stage := 0
+ 	credential := false
+-	for i < len(args) {
+-		value := args[i]
++	for index < len(args) {
++		value := args[index]
+ 		switch value {
+ 		case "--audio":
+-			if credential || req.Audio != nil || req.Volume != nil {
+-				return req, invalid
+-			}
+-			i++
+-			if i == len(args) || (args[i] != "on" && args[i] != "off") {
++			if credential || stage != 0 || req.Audio != nil {
++				return req, invalid
++			}
++			index++
++			if index == len(args) || (args[index] != "on" && args[index] != "off") {
+ 				return req, fmt.Errorf("audio must be on or off")
+ 			}
+-			enabled := args[i] == "on"
++			enabled := args[index] == "on"
+ 			req.Audio = &enabled
++			stage = 1
+ 		case "--volume":
+-			if credential || req.Volume != nil {
+-				return req, invalid
+-			}
+-			i++
++			if credential || stage > 1 || req.Volume != nil {
++				return req, invalid
++			}
++			index++
+ 			operand := ""
+-			if i < len(args) {
+-				operand = args[i]
++			if index < len(args) {
++				operand = args[index]
+ 			}
+ 			percent, err := parsePercent(operand)
+ 			if err != nil {
+ 				return req, err
+ 			}
+ 			req.Volume = &percent
++			stage = 2
++		case "--max-resolution":
++			if credential || stage > 2 || req.MaxResolution != nil {
++				return req, invalid
++			}
++			index++
++			if index == len(args) {
++				return req, fmt.Errorf("max resolution must be WIDTHxHEIGHT")
++			}
++			maximum, err := parseMaxResolution(args[index])
++			if err != nil {
++				return req, err
++			}
++			req.MaxResolution = maximum
++			stage = 3
++		case "--attempt-id":
++			if credential || stage > 3 || req.AttemptID != "" {
++				return req, invalid
++			}
++			index++
++			if index == len(args) || !validCtlAttemptID(args[index]) {
++				return req, fmt.Errorf("attempt ID is invalid")
++			}
++			req.AttemptID = args[index]
++			stage = 4
+ 		default:
+ 			if credential || value == "" || strings.HasPrefix(value, "-") {
+ 				return req, invalid
+@@ -166,9 +247,51 @@
+ 			req.Pin = value
+ 			credential = true
+ 		}
+-		i++
++		index++
++	}
++	if req.MaxResolution != nil && (req.Target == "" || req.AttemptID == "") {
++		return req, invalid
++	}
++	if req.AttemptID != "" && req.MaxResolution == nil && !credential {
++		return req, invalid
+ 	}
+ 	return req, nil
++}
++
++func parseDisconnectArgs(args []string) (daemon.Request, error) {
++	request := daemon.Request{Cmd: "disconnect"}
++	invalid := fmt.Errorf("invalid disconnect arguments")
++	index := 0
++	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
++		if args[0] == "" {
++			return request, invalid
++		}
++		request.Target = args[0]
++		index++
++	}
++	if index < len(args) {
++		if args[index] != "--attempt-id" {
++			return request, invalid
++		}
++		index++
++		if index == len(args) || !validCtlAttemptID(args[index]) {
++			return request, fmt.Errorf("attempt ID is invalid")
++		}
++		request.AttemptID = args[index]
++		index++
++		if index < len(args) {
++			if args[index] != "--resolution-failure-ack" || index+1 != len(args) {
++				return request, invalid
++			}
++			request.ResolutionFailureAck = true
++			index++
++		}
++	}
++	if index != len(args) || (request.AttemptID != "" && request.Target == "") ||
++		(request.ResolutionFailureAck && request.AttemptID == "") {
++		return request, invalid
++	}
++	return request, nil
+ }
+ 
+ func parseAudioArgs(args []string) (daemon.Request, error) {
+diff --git a/cmd/doubletake-ctl/resolution_test.go b/cmd/doubletake-ctl/resolution_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/doubletake-ctl/resolution_test.go
+@@ -0,0 +1,50 @@
++package main
++
++import (
++	"fmt"
++	"testing"
++
++	"doubletake/internal/airplay"
++)
++
++func TestParseResolutionConnectAndDisconnect(t *testing.T) {
++	maximum, err := parseMaxResolution("01920x01080")
++	if err != nil || *maximum != (airplay.VideoSize{Width: 1920, Height: 1080}) {
++		t.Fatal(maximum, err)
++	}
++	request, err := parseConnectArgs([]string{"192.0.2.10", "--audio", "on", "--volume", "30", "--max-resolution", "1920x1080", "--attempt-id", "A", "credential-canary"})
++	if err != nil || request.Target != "192.0.2.10" || request.AttemptID != "A" || request.MaxResolution == nil || *request.Volume != 30 {
++		t.Fatal(request, err)
++	}
++	disconnect, err := parseDisconnectArgs([]string{"192.0.2.10", "--attempt-id", "A", "--resolution-failure-ack"})
++	if err != nil || disconnect.Target != "192.0.2.10" || disconnect.AttemptID != "A" || !disconnect.ResolutionFailureAck {
++		t.Fatal(disconnect, err)
++	}
++	if _, err := parseMaxResolution("00000000000001920x00000000000001080"); err != nil {
++		t.Fatal(err)
++	}
++	for _, value := range []string{"auto", "1920X1080", "1919x1080", "1x2", "16386x1080", "1920x1080x2", "1920x1080 ", "9999999999999999999x2", "10000000000000000000x2"} {
++		if _, err := parseMaxResolution(value); err == nil {
++			t.Fatalf("accepted maximum %q", value)
++		}
++	}
++	if _, err := parseConnectArgs([]string{"--max-resolution", "1920x1080", "--attempt-id", "A"}); err == nil {
++		t.Fatal("accepted capped connect without target")
++	}
++	if _, err := parseConnectArgs([]string{"192.0.2.10", "--attempt-id", "A"}); err == nil {
++		t.Fatal("accepted fresh ID-only connect")
++	}
++	if _, err := parseDisconnectArgs([]string{"192.0.2.10", "--resolution-failure-ack"}); err == nil {
++		t.Fatal("accepted acknowledgement without attempt")
++	}
++	if _, err := parseDisconnectArgs([]string{"192.0.2.10", "--attempt-id", "A", "extra"}); err == nil {
++		t.Fatal("accepted extra disconnect argument")
++	}
++	if req, err := parseConnectArgs([]string{"192.0.2.10"}); err != nil || req.MaxResolution != nil || req.AttemptID != "" {
++		t.Fatal(req, err)
++	}
++	if req, err := parseDisconnectArgs([]string{"192.0.2.10"}); err != nil || req.AttemptID != "" {
++		t.Fatal(req, err)
++	}
++	fmt.Println("TRACE_JSON={\"trace\":\"resolution_cli_parser\"}")
++}
+diff --git a/cmd/doubletake/main.go b/cmd/doubletake/main.go
+--- a/cmd/doubletake/main.go
++++ b/cmd/doubletake/main.go
+@@ -86,7 +86,7 @@
+ 		// Stable, machine-readable tokens a supervisor can check before relying on
+ 		// an optional operation. One token per line; the schema line comes first so a
+ 		// newer consumer can tell an unknown format from an absent capability.
+-		for _, token := range []string{"capabilities-v1", "status-source", "status-source-complete", "target-volume"} {
++		for _, token := range []string{"capabilities-v1", "status-source", "status-source-complete", "target-volume", "target-resolution"} {
+ 			fmt.Println(token)
+ 		}
+ 		return
+diff --git a/internal/airplay/client.go b/internal/airplay/client.go
+--- a/internal/airplay/client.go
++++ b/internal/airplay/client.go
+@@ -1435,6 +1435,7 @@
+ 	NoAudio                bool          // Disable audio streaming
+ 	InitialVolume          *int          // nil preserves legacy setup
+ 	AudioEnabled           *bool         // false cannot be overridden by global settings
++	MaxResolution          *VideoSize    // nil preserves automatic receiver sizing
+ 
+ 	// PortMin/PortMax bound the local ports used for the audio UDP triple
+ 	// (timing/control/data, 3 consecutive ports). The receiver's event channel
+diff --git a/internal/airplay/mirror.go b/internal/airplay/mirror.go
+--- a/internal/airplay/mirror.go
++++ b/internal/airplay/mirror.go
+@@ -204,24 +204,27 @@
+ 
+ // MirrorSession manages an active screen mirroring session.
+ type MirrorSession struct {
+-	client      *AirPlayClient
+-	dataConn    net.Conn
+-	dataMu      sync.Mutex // protects writes to dataConn
+-	eventConn   net.Conn
+-	timingConn  net.PacketConn
+-	cancel      context.CancelFunc
+-	closeOnce   sync.Once
+-	workers     sync.WaitGroup
+-	closeErr    error
+-	streamDone  chan struct{}
+-	streamOnce  sync.Once
+-	streamErrMu sync.Mutex
+-	streamErr   error
+-	DataPort    int
+-	videoWidth  int
+-	videoHeight int
+-	videoCodec  VideoCodec
+-	sessionURI  string // RTSP session URI for TEARDOWN
++	client        *AirPlayClient
++	dataConn      net.Conn
++	dataMu        sync.Mutex // protects writes to dataConn
++	eventConn     net.Conn
++	timingConn    net.PacketConn
++	cancel        context.CancelFunc
++	closeOnce     sync.Once
++	workers       sync.WaitGroup
++	closeErr      error
++	streamDone    chan struct{}
++	streamOnce    sync.Once
++	streamErrMu   sync.Mutex
++	streamErr     error
++	DataPort      int
++	videoWidth    int
++	videoHeight   int
++	videoSizeMu   sync.RWMutex
++	effectiveSize VideoSize
++	maxResolution *VideoSize
++	videoCodec    VideoCodec
++	sessionURI    string // RTSP session URI for TEARDOWN
+ 
+ 	streamCipher       func([]byte) []byte // AES-CTR encryption
+ 	chachaCipher       cipher.AEAD         // ChaCha20-Poly1305 AEAD (nil = use AES-CTR)
+@@ -783,8 +786,15 @@
+ 			}
+ 			selection.reason = "media-first audio latency was committed before HEVC calibration"
+ 		}
++		var effectiveVideoSize VideoSize
+ 		prepareSelection := func(selected videoSelection) (time.Duration, error) {
+-			canvasW, canvasH := selected.width, selected.height
++			candidate := VideoSize{Width: selected.width, Height: selected.height}
++			fitted, err := FitVideoSize(candidate, cfg.MaxResolution)
++			if err != nil {
++				return 0, err
++			}
++			effectiveVideoSize = fitted
++			canvasW, canvasH := fitted.Width, fitted.Height
+ 			maxW, maxH := info.MaxVideoSize()
+ 			dbg("[SETUP] receiver video canvas: %dx%d (maximum %dx%d, codec=%s, requested=%s: %s)", canvasW, canvasH, maxW, maxH, selected.codec, normalizeVideoCodec(cfg.VideoCodec), selected.reason)
+ 			minimumVideoLead := time.Duration(0)
+@@ -1136,6 +1146,8 @@
+ 		cancel:             cancelSession,
+ 		DataPort:           dataPort,
+ 		videoCodec:         videoCodec,
++		effectiveSize:      effectiveVideoSize,
++		maxResolution:      copyVideoSize(cfg.MaxResolution),
+ 		firstFrameSent:     make(chan struct{}),
+ 		streamDone:         make(chan struct{}),
+ 		noAudio:            cfg.NoAudio,
+@@ -1422,9 +1434,10 @@
+ 			// codec header reports exactly what the encoder produced, regardless
+ 			// of the captured surface size (which we no longer pin to a config
+ 			// value — Wayland surfaces in particular are not pixel-perfect).
+-			if w, h, ok := spsDimensions(latestSPS); ok && (s.videoWidth != w || s.videoHeight != h) {
+-				dbg("[STREAM] encoded content size from SPS: %dx%d", w, h)
+-				s.videoWidth, s.videoHeight = w, h
++			if w, h, ok := spsDimensions(latestSPS); ok {
++				if err := s.recordEncodedVideoSize(w, h); err != nil {
++					return fmt.Errorf("encoded video size: %w", err)
++				}
+ 			}
+ 			avcC := buildAVCCConfig(latestSPS, latestPPS)
+ 			if frameCount < 20 {
+@@ -2443,6 +2456,7 @@
+ 		value := *cfg.AudioEnabled
+ 		cfg.AudioEnabled = &value
+ 	}
++	cfg.MaxResolution = copyVideoSize(cfg.MaxResolution)
+ 	cfg.NoAudio = cfg.NoAudio || (cfg.AudioEnabled != nil && !*cfg.AudioEnabled)
+ 	return cfg
+ }
+@@ -2506,6 +2520,37 @@
+ // AudioStream returns the audio stream for this session (may be nil).
+ func (s *MirrorSession) AudioStream() *AudioStream {
+ 	return s.audioStream
++}
++
++func (s *MirrorSession) EncodedVideoSize() (VideoSize, bool) {
++	s.videoSizeMu.RLock()
++	defer s.videoSizeMu.RUnlock()
++	if s.videoWidth <= 0 || s.videoHeight <= 0 {
++		return VideoSize{}, false
++	}
++	return VideoSize{Width: s.videoWidth, Height: s.videoHeight}, true
++}
++
++func (s *MirrorSession) recordEncodedVideoSize(width, height int) error {
++	size := VideoSize{Width: width, Height: height}
++	if err := ValidateVideoSize(size); err != nil {
++		return fmt.Errorf("%w: encoded size", ErrResolutionUnsupported)
++	}
++	if s.maxResolution != nil && (width > s.maxResolution.Width || height > s.maxResolution.Height) {
++		return fmt.Errorf("%w: encoded size", ErrResolutionUnsupported)
++	}
++	s.videoSizeMu.Lock()
++	s.videoWidth = width
++	s.videoHeight = height
++	s.videoSizeMu.Unlock()
++	return nil
++}
++
++func (s *MirrorSession) EffectiveVideoSize() (VideoSize, bool) {
++	if s.effectiveSize.Width <= 0 || s.effectiveSize.Height <= 0 {
++		return VideoSize{}, false
++	}
++	return s.effectiveSize, true
+ }
+ 
+ // ntpTimingResponder replies to NTP timing requests from the Apple TV.
+diff --git a/internal/airplay/mirror_setup_test.go b/internal/airplay/mirror_setup_test.go
+--- a/internal/airplay/mirror_setup_test.go
++++ b/internal/airplay/mirror_setup_test.go
+@@ -1607,3 +1607,54 @@
+ 		return "Status"
+ 	}
+ }
++
++func TestFitVideoSize(t *testing.T) {
++	maximum := func(width, height int) *VideoSize {
++		return &VideoSize{Width: width, Height: height}
++	}
++	cases := []struct {
++		name      string
++		candidate VideoSize
++		maximum   *VideoSize
++		want      VideoSize
++	}{
++		{"landscape", VideoSize{1920, 1080}, maximum(1000, 1000), VideoSize{1000, 562}},
++		{"portrait", VideoSize{1080, 1920}, maximum(1000, 1000), VideoSize{562, 1000}},
++		{"no_upscale", VideoSize{1280, 720}, maximum(1920, 1080), VideoSize{1280, 720}},
++		{"equal_fit", VideoSize{3840, 2160}, maximum(1920, 1080), VideoSize{1920, 1080}},
++		{"odd_candidate", VideoSize{1919, 1079}, maximum(1000, 1000), VideoSize{1000, 562}},
++		{"candidate_over_configured_bound", VideoSize{32768, 18432}, maximum(1920, 1080), VideoSize{1920, 1080}},
++	}
++	for _, test := range cases {
++		t.Run(test.name, func(t *testing.T) {
++			got, err := FitVideoSize(test.candidate, test.maximum)
++			if err != nil || got != test.want {
++				t.Fatalf("FitVideoSize(%+v, %+v) = %+v, %v", test.candidate, test.maximum, got, err)
++			}
++			fmt.Printf("TRACE_JSON={\"trace\":\"fit_%s\",\"width\":%d,\"height\":%d}\n", test.name, got.Width, got.Height)
++		})
++	}
++	odd := VideoSize{Width: 1919, Height: 1079}
++	if got, err := FitVideoSize(odd, nil); err != nil || got != odd {
++		t.Fatalf("automatic sizing changed candidate: %+v, %v", got, err)
++	}
++	fmt.Printf("TRACE_JSON={\"trace\":\"auto_identity_odd_candidate\",\"width\":%d,\"height\":%d}\n", odd.Width, odd.Height)
++	if _, err := FitVideoSize(VideoSize{1920, 1080}, maximum(2, 2)); !errors.Is(err, ErrResolutionUnsupported) {
++		t.Fatalf("impossible small fit error = %v", err)
++	} else {
++		fmt.Printf("TRACE_JSON={\"trace\":\"fit_small_rejected\"}\n")
++	}
++	if _, err := FitVideoSize(VideoSize{int(^uint(0) >> 1), 1}, maximum(1920, 1080)); !errors.Is(err, ErrResolutionUnsupported) {
++		t.Fatalf("overflow error = %v", err)
++	}
++	for _, invalid := range []VideoSize{{0, 1080}, {-1, 1080}, {1920, 0}} {
++		if _, err := FitVideoSize(invalid, maximum(1920, 1080)); !errors.Is(err, ErrResolutionUnsupported) {
++			t.Fatalf("candidate %+v error = %v", invalid, err)
++		}
++	}
++	for _, invalid := range []VideoSize{{1, 2}, {3, 4}, {16386, 1080}} {
++		if _, err := FitVideoSize(VideoSize{1920, 1080}, &invalid); !errors.Is(err, ErrResolutionUnsupported) {
++			t.Fatalf("maximum %+v error = %v", invalid, err)
++		}
++	}
++}
+diff --git a/internal/airplay/resolution.go b/internal/airplay/resolution.go
+new file mode 100644
+--- /dev/null
++++ b/internal/airplay/resolution.go
+@@ -0,0 +1,90 @@
++package airplay
++
++import (
++	"errors"
++	"fmt"
++)
++
++type VideoSize struct {
++	Width  int `json:"width"`
++	Height int `json:"height"`
++}
++
++var ErrResolutionUnsupported = errors.New("resolution unsupported")
++
++func ValidateVideoSize(size VideoSize) error {
++	if size.Width < 2 || size.Height < 2 || size.Width > 16384 || size.Height > 16384 ||
++		size.Width%2 != 0 || size.Height%2 != 0 {
++		return errors.New("invalid configured video size")
++	}
++	return nil
++}
++
++func validateCandidateVideoSize(candidate VideoSize) error {
++	if candidate.Width < 1 || candidate.Height < 1 {
++		return errors.New("candidate dimensions must be positive")
++	}
++	return nil
++}
++
++func checkedMulInt64(left, right int64) (int64, bool) {
++	if left < 0 || right < 0 {
++		return 0, false
++	}
++	if left != 0 && right > int64(^uint64(0)>>1)/left {
++		return 0, false
++	}
++	return left * right, true
++}
++
++func copyVideoSize(value *VideoSize) *VideoSize {
++	if value == nil {
++		return nil
++	}
++	copy := *value
++	return &copy
++}
++
++func FitVideoSize(candidate VideoSize, maximum *VideoSize) (VideoSize, error) {
++	if maximum == nil {
++		return candidate, nil
++	}
++	if err := validateCandidateVideoSize(candidate); err != nil {
++		return VideoSize{}, fmt.Errorf("%w: candidate", ErrResolutionUnsupported)
++	}
++	if err := ValidateVideoSize(*maximum); err != nil {
++		return VideoSize{}, fmt.Errorf("%w: maximum", ErrResolutionUnsupported)
++	}
++	candidateWidth, candidateHeight := int64(candidate.Width), int64(candidate.Height)
++	maximumWidth, maximumHeight := int64(maximum.Width), int64(maximum.Height)
++	widthRatioNumerator, widthRatioDenominator := maximumWidth, candidateWidth
++	heightRatioNumerator, heightRatioDenominator := maximumHeight, candidateHeight
++	widthProduct, widthProductOK := checkedMulInt64(widthRatioNumerator, heightRatioDenominator)
++	heightProduct, heightProductOK := checkedMulInt64(heightRatioNumerator, widthRatioDenominator)
++	if !widthProductOK || !heightProductOK {
++		return VideoSize{}, fmt.Errorf("%w: candidate ratio overflow", ErrResolutionUnsupported)
++	}
++	scaleNumerator, scaleDenominator := int64(1), int64(1)
++	if widthRatioNumerator < widthRatioDenominator || heightRatioNumerator < heightRatioDenominator {
++		if widthProduct <= heightProduct {
++			scaleNumerator, scaleDenominator = widthRatioNumerator, widthRatioDenominator
++		} else {
++			scaleNumerator, scaleDenominator = heightRatioNumerator, heightRatioDenominator
++		}
++	}
++	scaledWidth, widthOK := checkedMulInt64(candidateWidth, scaleNumerator)
++	scaledHeight, heightOK := checkedMulInt64(candidateHeight, scaleNumerator)
++	if !widthOK || !heightOK {
++		return VideoSize{}, fmt.Errorf("%w: fitted arithmetic overflow", ErrResolutionUnsupported)
++	}
++	width := 2 * int((scaledWidth/scaleDenominator)/2)
++	height := 2 * int((scaledHeight/scaleDenominator)/2)
++	fitted := VideoSize{Width: width, Height: height}
++	if width < 2 || height < 2 || width > maximum.Width || height > maximum.Height {
++		return VideoSize{}, fmt.Errorf("%w: fitted canvas", ErrResolutionUnsupported)
++	}
++	if err := ValidateVideoSize(fitted); err != nil {
++		return VideoSize{}, fmt.Errorf("%w: fitted canvas", ErrResolutionUnsupported)
++	}
++	return fitted, nil
++}
+diff --git a/internal/daemon/daemon.go b/internal/daemon/daemon.go
+--- a/internal/daemon/daemon.go
++++ b/internal/daemon/daemon.go
+@@ -42,12 +42,15 @@
+ 
+ // Request is a command sent to the daemon over the control socket.
+ type Request struct {
+-	Cmd    string `json:"cmd"`
+-	Target string `json:"target,omitempty"`
+-	Port   int    `json:"port,omitempty"`
+-	Pin    string `json:"pin,omitempty"`
+-	Audio  *bool  `json:"audio,omitempty"`
+-	Volume *int   `json:"volume,omitempty"`
++	Cmd                  string             `json:"cmd"`
++	Target               string             `json:"target,omitempty"`
++	Port                 int                `json:"port,omitempty"`
++	Pin                  string             `json:"pin,omitempty"`
++	Audio                *bool              `json:"audio,omitempty"`
++	Volume               *int               `json:"volume,omitempty"`
++	MaxResolution        *airplay.VideoSize `json:"max_resolution,omitempty"`
++	AttemptID            string             `json:"attempt_id,omitempty"`
++	ResolutionFailureAck bool               `json:"resolution_failure_ack,omitempty"`
+ }
+ 
+ // StreamInfo describes one active (or connecting) mirror stream.
+@@ -61,10 +64,15 @@
+ 	// Source is the complete portal metadata retained by this stream's own
+ 	// capture group. Callers must correlate it with compositor outputs and
+ 	// ownership before claiming a particular physical display is captured.
+-	Source      *airplay.SourceInfo `json:"source,omitempty"`
+-	Volume      *int                `json:"volume,omitempty"`
+-	VolumeState string              `json:"volume_state"`
+-	AudioClosed bool                `json:"audio_closed"`
++	Source          *airplay.SourceInfo `json:"source,omitempty"`
++	Volume          *int                `json:"volume,omitempty"`
++	VolumeState     string              `json:"volume_state"`
++	AudioClosed     bool                `json:"audio_closed"`
++	AttemptID       string              `json:"attempt_id,omitempty"`
++	EffectiveWidth  int                 `json:"effective_width,omitempty"`
++	EffectiveHeight int                 `json:"effective_height,omitempty"`
++	VideoWidth      int                 `json:"video_width,omitempty"`
++	VideoHeight     int                 `json:"video_height,omitempty"`
+ }
+ 
+ // Response is returned to the caller for every request.
+@@ -77,12 +85,17 @@
+ 	AudioMuted bool   `json:"audio_muted"`
+ 	// NeedsPIN is retained for older clients and is true only for an on-screen
+ 	// PIN. NeedsCredential and CredentialKind distinguish configured passwords.
+-	NeedsPIN        bool           `json:"needs_pin,omitempty"`
+-	NeedsCredential bool           `json:"needs_credential,omitempty"`
+-	CredentialKind  CredentialKind `json:"credential_kind,omitempty"`
+-	Error           string         `json:"error,omitempty"`
+-	Devices         []DeviceInfo   `json:"devices,omitempty"`
+-	Streams         []StreamInfo   `json:"streams,omitempty"`
++	NeedsPIN           bool                `json:"needs_pin,omitempty"`
++	NeedsCredential    bool                `json:"needs_credential,omitempty"`
++	CredentialKind     CredentialKind      `json:"credential_kind,omitempty"`
++	Error              string              `json:"error,omitempty"`
++	Devices            []DeviceInfo        `json:"devices,omitempty"`
++	Streams            []StreamInfo        `json:"streams,omitempty"`
++	Target             string              `json:"target,omitempty"`
++	AttemptID          string              `json:"attempt_id,omitempty"`
++	DisconnectOutcome  DisconnectOutcome   `json:"disconnect_outcome,omitempty"`
++	Code               string              `json:"code,omitempty"`
++	ResolutionFailures []ResolutionFailure `json:"resolution_failures,omitempty"`
+ }
+ 
+ // DeviceInfo is a simplified view of a discovered AirPlay device.
+@@ -211,34 +224,38 @@
+ 
+ // activeStream tracks the state of a single mirroring session to one receiver.
+ type activeStream struct {
+-	device          string // friendly name
+-	deviceIP        string
+-	deviceID        string
+-	state           State
+-	audioMuted      bool
+-	session         *airplay.MirrorSession
+-	client          *airplay.AirPlayClient
+-	sink            *airplay.BroadcastSink // fan-out video sink (nil when no broadcast)
+-	captureGroup    *videoCaptureGroup     // encoder group selected from the resolved nominal canvas
+-	cancelFn        context.CancelFunc
+-	credentialCh    chan string
+-	credentialKind  CredentialKind
+-	initialVolume   *int
+-	initialAudio    *bool
+-	volume          *int
+-	volumeState     string
+-	audioLevelReady bool
+-	volumeDesired   *volumeRequest
+-	volumeRunning   bool
+-	volumeCancel    context.CancelFunc
+-	volumeContext   context.Context
+-	volumeSeq       uint64
+-	volumeDone      chan struct{}
+-	audioClosed     bool
+-	audioCancel     context.CancelFunc
+-	audioStarting   bool
+-	audioCapture    *airplay.AudioCapture
+-	audioDone       chan struct{}
++	device            string // friendly name
++	deviceIP          string
++	deviceID          string
++	maxResolution     *airplay.VideoSize
++	attemptID         string
++	streamDone        chan struct{}
++	resolutionFailure bool
++	state             State
++	audioMuted        bool
++	session           *airplay.MirrorSession
++	client            *airplay.AirPlayClient
++	sink              *airplay.BroadcastSink // fan-out video sink (nil when no broadcast)
++	captureGroup      *videoCaptureGroup     // encoder group selected from the resolved nominal canvas
++	cancelFn          context.CancelFunc
++	credentialCh      chan string
++	credentialKind    CredentialKind
++	initialVolume     *int
++	initialAudio      *bool
++	volume            *int
++	volumeState       string
++	audioLevelReady   bool
++	volumeDesired     *volumeRequest
++	volumeRunning     bool
++	volumeCancel      context.CancelFunc
++	volumeContext     context.Context
++	volumeSeq         uint64
++	volumeDone        chan struct{}
++	audioClosed       bool
++	audioCancel       context.CancelFunc
++	audioStarting     bool
++	audioCapture      *airplay.AudioCapture
++	audioDone         chan struct{}
+ }
+ 
+ type volumeRequest struct {
+@@ -368,12 +385,15 @@
+ 	credStore      *airplay.CredentialStore
+ 
+ 	// Multi-stream state
+-	streams         map[string]*activeStream               // keyed by target IP
+-	captureGroups   map[videoCaptureKey]*videoCaptureGroup // one encoder/fan-out per advertised canvas
+-	capturePortalMu sync.Mutex                             // serializes interactive Wayland portal access
+-	captureStartMu  sync.Mutex                             // serializes exact-size group publication/encoder startup
+-	lastError       string                                 // most recent asynchronous stream failure
+-	lastErrorTarget string                                 // target associated with lastError; empty for capture-wide errors
++	streams             map[string]*activeStream               // keyed by target IP
++	captureGroups       map[videoCaptureKey]*videoCaptureGroup // one encoder/fan-out per advertised canvas
++	capturePortalMu     sync.Mutex                             // serializes interactive Wayland portal access
++	captureStartMu      sync.Mutex                             // serializes exact-size group publication/encoder startup
++	lastError           string                                 // most recent asynchronous stream failure
++	lastErrorTarget     string                                 // target associated with lastError; empty for capture-wide errors
++	resolutionFailures  map[resolutionAttemptKey]ResolutionFailure
++	resolutionCompleted map[resolutionAttemptKey]resolutionCompletion
++	resolutionRetiring  map[resolutionAttemptKey]*resolutionRelease
+ 
+ 	discoverCancel context.CancelFunc
+ 	listener       net.Listener
+@@ -419,11 +439,14 @@
+ 	}
+ 
+ 	return &Daemon{
+-		cfg:            cfg,
+-		deviceLastSeen: make(map[string]time.Time),
+-		streams:        make(map[string]*activeStream),
+-		captureGroups:  make(map[videoCaptureKey]*videoCaptureGroup),
+-		credStore:      cs,
++		cfg:                 cfg,
++		deviceLastSeen:      make(map[string]time.Time),
++		streams:             make(map[string]*activeStream),
++		captureGroups:       make(map[videoCaptureKey]*videoCaptureGroup),
++		resolutionFailures:  make(map[resolutionAttemptKey]ResolutionFailure),
++		resolutionCompleted: make(map[resolutionAttemptKey]resolutionCompletion),
++		resolutionRetiring:  make(map[resolutionAttemptKey]*resolutionRelease),
++		credStore:           cs,
+ 	}, nil
+ }
+ 
+@@ -599,6 +622,9 @@
+ 	var raw json.RawMessage
+ 	if err := dec.Decode(&raw); err != nil {
+ 		return Request{}, fmt.Errorf("invalid request: %w", err)
++	}
++	if hasResolutionControlMember(raw) {
++		return decodeResolutionControlRequest(raw)
+ 	}
+ 	var fields map[string]json.RawMessage
+ 	_ = json.Unmarshal(raw, &fields)
+@@ -1085,7 +1111,7 @@
+ 		}
+ 	}
+ 
+-	return Response{
++	response := Response{
+ 		OK:              ok,
+ 		State:           overall,
+ 		Device:          device,
+@@ -1098,6 +1124,8 @@
+ 		Error:           errMsg,
+ 		Streams:         streams,
+ 	}
++	d.attachResolutionStatusLocked(&response)
++	return response
+ }
+ 
+ func waitingCredentialKind(stream *activeStream) CredentialKind {
+@@ -1147,9 +1175,15 @@
+ 	}
+ }
+ 
+-func (d *Daemon) handleConnect(req Request) Response {
+-	if req.Volume != nil && (*req.Volume < 0 || *req.Volume > 100) {
++func (d *Daemon) handleConnect(request Request) Response {
++	if request.Volume != nil && (*request.Volume < 0 || *request.Volume > 100) {
+ 		return Response{OK: false, Error: "invalid connect audio intent"}
++	}
++	if request.MaxResolution != nil && (airplay.ValidateVideoSize(*request.MaxResolution) != nil || request.Target == "" || request.AttemptID == "") {
++		return d.invalidResolutionInput("invalid_input")
++	}
++	if request.AttemptID != "" && !validAttemptID(request.AttemptID) {
++		return d.invalidResolutionInput("invalid_input")
+ 	}
+ 	d.mu.Lock()
+ 	if d.shuttingDown {
+@@ -1160,8 +1194,8 @@
+ 	// Resume a pending authentication session without replacing its AirPlay
+ 	// client. A target is required only when more than one receiver is waiting;
+ 	// targetless submissions remain compatible with older control clients.
+-	if req.Pin != "" {
+-		target := req.Target
++	if request.Pin != "" {
++		target := request.Target
+ 		if target == "" {
+ 			pending := d.pendingCredentialTargetsLocked()
+ 			switch len(pending) {
+@@ -1184,8 +1218,21 @@
+ 				d.mu.Unlock()
+ 				return Response{OK: false, State: state, Error: "credential prompt is not ready for " + target}
+ 			}
+-			if (req.Audio != nil && (entry.initialAudio == nil || *req.Audio != *entry.initialAudio)) ||
+-				(req.Volume != nil && (entry.initialVolume == nil || *req.Volume != *entry.initialVolume)) {
++			optionsChanged := false
++			if entry.attemptID == "" {
++				optionsChanged = request.MaxResolution != nil || request.AttemptID != ""
++			} else {
++				optionsChanged = request.AttemptID != entry.attemptID ||
++					(request.MaxResolution != nil && (entry.maxResolution == nil || *request.MaxResolution != *entry.maxResolution))
++			}
++			if optionsChanged {
++				response := d.statusResponseLocked(false, "stale_start_options")
++				response.Code = "invalid_input"
++				d.mu.Unlock()
++				return response
++			}
++			if (request.Audio != nil && (entry.initialAudio == nil || *request.Audio != *entry.initialAudio)) ||
++				(request.Volume != nil && (entry.initialVolume == nil || *request.Volume != *entry.initialVolume)) {
+ 				response := d.statusResponseLocked(false, "connect intent cannot change while waiting for credentials")
+ 				d.mu.Unlock()
+ 				return response
+@@ -1194,7 +1241,7 @@
+ 			entry.credentialKind = ""
+ 			d.clearLastErrorForTargetLocked(target)
+ 			// credentialCh is buffered and each pending session can be claimed only once.
+-			entry.credentialCh <- req.Pin
++			entry.credentialCh <- request.Pin
+ 			state := d.overallStateLocked()
+ 			d.mu.Unlock()
+ 			return Response{OK: true, State: state, Device: target, DeviceIP: target}
+@@ -1202,9 +1249,27 @@
+ 		// No existing entry means this is a new targeted connection with a
+ 		// credential supplied up front; continue into normal connection setup.
+ 	}
++	if request.AttemptID != "" && request.MaxResolution == nil {
++		response := d.statusResponseLocked(false, "stale_start_options")
++		response.Code = "invalid_input"
++		d.mu.Unlock()
++		return response
++	}
+ 
+ 	// Reject a duplicate connection to the same target.
+-	target := req.Target
++	target := request.Target
++	connectKey := resolutionAttemptKey{target: target, attemptID: request.AttemptID}
++	if request.AttemptID != "" {
++		_, completed := d.resolutionCompleted[connectKey]
++		_, failed := d.resolutionFailures[connectKey]
++		_, retiring := d.resolutionRetiring[connectKey]
++		if completed || failed || retiring {
++			response := d.statusResponseLocked(false, "attempt_reused")
++			response.Code = "invalid_input"
++			d.mu.Unlock()
++			return response
++		}
++	}
+ 	if target != "" {
+ 		if existing, ok := d.streams[target]; ok {
+ 			st := existing.state
+@@ -1214,7 +1279,7 @@
+ 	}
+ 
+ 	// If no target specified, use first cached device not already streaming.
+-	port := req.Port
++	port := request.Port
+ 	if target == "" {
+ 		target, port = d.pickFreeDeviceLocked(port)
+ 		if target == "" {
+@@ -1242,12 +1307,15 @@
+ 	connCtx, cancel := context.WithCancel(context.Background())
+ 	entry := &activeStream{
+ 		deviceIP:      target,
++		maxResolution: copyVideoSize(request.MaxResolution),
++		attemptID:     request.AttemptID,
++		streamDone:    make(chan struct{}),
+ 		state:         StateConnecting,
+ 		cancelFn:      cancel,
+ 		credentialCh:  make(chan string, 1),
+-		initialVolume: copyVolume(req.Volume),
+-		initialAudio:  copyAudio(req.Audio),
+-		audioClosed:   d.cfg.NoAudio || (req.Audio != nil && !*req.Audio),
++		initialVolume: copyVolume(request.Volume),
++		initialAudio:  copyAudio(request.Audio),
++		audioClosed:   d.cfg.NoAudio || (request.Audio != nil && !*request.Audio),
+ 		volumeState:   "unrequested",
+ 	}
+ 	entry.audioLevelReady = !entry.audioClosed && entry.initialVolume == nil
+@@ -1263,7 +1331,8 @@
+ 
+ 	go func() {
+ 		defer d.streamWorkers.Done()
+-		d.connectAndStream(connCtx, entry, target, port, req.Pin)
++		defer close(entry.streamDone)
++		d.connectAndStream(connCtx, entry, target, port, request.Pin)
+ 	}()
+ 
+ 	d.mu.Lock()
+@@ -1360,6 +1429,7 @@
+ 			log.Printf("[daemon] %s", failure)
+ 		}
+ 		cleanup.run()
++		d.finishNaturalResolution(entry)
+ 	}
+ 
+ 	// A receiver-configured password and an on-screen pairing PIN travel through
+@@ -1613,6 +1683,7 @@
+ 	}
+ 	defer func() { capturePreparation.Close() }()
+ 	streamCfg := d.mirrorStreamConfig()
++	streamCfg.MaxResolution = copyVideoSize(entry.maxResolution)
+ 	streamCfg.InitialVolume = copyVolume(entry.initialVolume)
+ 	streamCfg.AudioEnabled = copyAudio(entry.initialAudio)
+ 	streamCfg.NoAudio = streamCfg.NoAudio || (streamCfg.AudioEnabled != nil && !*streamCfg.AudioEnabled)
+@@ -1623,7 +1694,7 @@
+ 	prepareVideo := func(width, height int, codec airplay.VideoCodec) (airplay.VideoPreparationResult, error) {
+ 		key := normalizedVideoCaptureKey(width, height, codec)
+ 		if broadcast != nil {
+-			if key.codec == selectedCaptureKey.codec {
++			if key.codec == selectedCaptureKey.codec && (entry.maxResolution == nil || key == selectedCaptureKey) {
+ 				if key.maxWidth != selectedCaptureKey.maxWidth || key.maxHeight != selectedCaptureKey.maxHeight {
+ 					log.Printf("[daemon] receiver updated the %s canvas to %dx%d after capture started; keeping %dx%d for this session",
+ 						key.codec, key.maxWidth, key.maxHeight, selectedCaptureKey.maxWidth, selectedCaptureKey.maxHeight)
+@@ -1636,9 +1707,20 @@
+ 				d.mu.Unlock()
+ 				return airplay.VideoPreparationResult{MinimumVideoLead: lead}, nil
+ 			}
+-			return airplay.VideoPreparationResult{}, fmt.Errorf("receiver changed video from %s %dx%d to %s %dx%d during setup",
+-				selectedCaptureKey.codec, selectedCaptureKey.maxWidth, selectedCaptureKey.maxHeight,
+-				key.codec, key.maxWidth, key.maxHeight)
++			if entry.maxResolution != nil && key.codec == selectedCaptureKey.codec {
++				d.mu.Lock()
++				oldGroup := entry.captureGroup
++				entry.captureGroup = nil
++				cleanup := d.detachCaptureGroupIfUnusedLocked(oldGroup)
++				d.mu.Unlock()
++				cleanup.run()
++				broadcast = nil
++				selectedCaptureKey = videoCaptureKey{}
++			} else {
++				return airplay.VideoPreparationResult{}, fmt.Errorf("receiver changed video from %s %dx%d to %s %dx%d during setup",
++					selectedCaptureKey.codec, selectedCaptureKey.maxWidth, selectedCaptureKey.maxHeight,
++					key.codec, key.maxWidth, key.maxHeight)
++			}
+ 		}
+ 		resolved, minimumVideoLead, startErr := d.getOrStartPreparedCaptureGroup(ctx, entry, capturePreparation, width, height, codec)
+ 		if startErr != nil {
+@@ -1680,6 +1762,7 @@
+ 		},
+ 	)
+ 	if err != nil {
++		entry.resolutionFailure = errors.Is(err, airplay.ErrResolutionUnsupported)
+ 		removeStream(fmt.Sprintf("mirror setup failed: %v", err))
+ 		return
+ 	}
+@@ -1723,11 +1806,16 @@
+ 	// resources instead, and the idempotent local audio cleanup can still finish.
+ 	d.mu.Lock()
+ 	cleanup := daemonCleanup{}
+-	if d.streams[target] == entry {
++	detachedByWorker := d.streams[target] == entry
++	if detachedByWorker {
++		d.beginNaturalResolutionLocked(entry)
+ 		cleanup = d.detachStreamLocked(target)
+ 	}
+ 	d.mu.Unlock()
+ 	cleanup.run()
++	if detachedByWorker {
++		d.finishNaturalResolution(entry)
++	}
+ 
+ 	log.Printf("[daemon] stream ended for %s", target)
+ }
+@@ -2102,8 +2190,6 @@
+ func (d *Daemon) finishCaptureGroup(group *videoCaptureGroup, broadcast *airplay.BroadcastCapture, runErr error) {
+ 	unexpected := runErr != nil && !errors.Is(runErr, io.EOF)
+ 	d.mu.Lock()
+-	// An intentionally stopped group can finish after another capture with the
+-	// same dimensions has already started. Never tear down that replacement.
+ 	if d.captureGroups[group.key] != group || group.broadcast != broadcast {
+ 		d.mu.Unlock()
+ 		return
+@@ -2113,18 +2199,36 @@
+ 		d.lastError = fmt.Sprintf("%dx%d capture failed: %v", group.key.maxWidth, group.key.maxHeight, runErr)
+ 		d.lastErrorTarget = ""
+ 	}
+-	// A capture failure affects only receivers consuming this encoded canvas;
+-	// other resolution groups continue streaming.
++	entries := make([]*activeStream, 0)
++	if inUse {
++		for _, entry := range d.streams {
++			if entry.captureGroup != group || entry.attemptID == "" {
++				continue
++			}
++			entry.resolutionFailure = errors.Is(runErr, airplay.ErrResolutionUnsupported)
++			d.beginNaturalResolutionLocked(entry)
++			entries = append(entries, entry)
++		}
++	}
+ 	cleanup := d.detachCaptureGroupStreamsLocked(group)
+ 	d.mu.Unlock()
+-
+ 	if unexpected {
+ 		log.Printf("[daemon] %dx%d capture error: %v", group.key.maxWidth, group.key.maxHeight, runErr)
+ 	}
+ 	cleanup.run()
+-}
+-
+-func (d *Daemon) handleDisconnect(req Request) Response {
++	for _, entry := range entries {
++		if entry.streamDone != nil {
++			<-entry.streamDone
++		}
++		d.finishNaturalResolution(entry)
++	}
++}
++
++func (d *Daemon) handleDisconnect(request Request) Response {
++	if request.AttemptID != "" {
++		return d.handleAttemptDisconnect(request)
++	}
++	req := request
+ 	d.mu.Lock()
+ 
+ 	// If a target is specified, disconnect only that stream.
+diff --git a/internal/daemon/daemonclient/client.go b/internal/daemon/daemonclient/client.go
+--- a/internal/daemon/daemonclient/client.go
++++ b/internal/daemon/daemonclient/client.go
+@@ -6,6 +6,7 @@
+ 	"net"
+ 	"time"
+ 
++	"doubletake/internal/airplay"
+ 	"doubletake/internal/daemon"
+ )
+ 
+@@ -48,6 +49,14 @@
+ 	return c.send(daemon.Request{Cmd: "connect", Target: target, Port: port, Pin: pin, Audio: audio, Volume: volume})
+ }
+ 
++func (c *Client) ConnectWithOptions(target string, port int, pin string, audio *bool, volume *int, maximum *airplay.VideoSize, attemptID string) (*daemon.Response, error) {
++	return c.send(daemon.Request{
++		Cmd: "connect", Target: target, Port: port, Pin: pin,
++		Audio: copyBool(audio), Volume: copyInt(volume),
++		MaxResolution: copyVideoSize(maximum), AttemptID: attemptID,
++	})
++}
++
+ func (c *Client) Volume(percent int, target string) (*daemon.Response, error) {
+ 	return c.send(daemon.Request{Cmd: "volume", Target: target, Volume: &percent})
+ }
+@@ -63,6 +72,13 @@
+ }
+ 
+ // DisconnectTarget stops the mirroring session to a specific receiver IP.
++func (c *Client) DisconnectAttempt(target, attemptID string, resolutionFailureAck bool) (*daemon.Response, error) {
++	return c.send(daemon.Request{
++		Cmd: "disconnect", Target: target, AttemptID: attemptID,
++		ResolutionFailureAck: resolutionFailureAck,
++	})
++}
++
+ func (c *Client) DisconnectTarget(target string) (*daemon.Response, error) {
+ 	return c.send(daemon.Request{Cmd: "disconnect", Target: target})
+ }
+@@ -87,6 +103,30 @@
+ 	return c.send(daemon.Request{Cmd: "unmute", Target: target})
+ }
+ 
++func copyBool(value *bool) *bool {
++	if value == nil {
++		return nil
++	}
++	copy := *value
++	return &copy
++}
++
++func copyInt(value *int) *int {
++	if value == nil {
++		return nil
++	}
++	copy := *value
++	return &copy
++}
++
++func copyVideoSize(value *airplay.VideoSize) *airplay.VideoSize {
++	if value == nil {
++		return nil
++	}
++	copy := *value
++	return &copy
++}
++
+ func (c *Client) send(req daemon.Request) (*daemon.Response, error) {
+ 	conn, err := net.DialTimeout("unix", c.SocketPath, 5*time.Second)
+ 	if err != nil {
+diff --git a/internal/daemon/daemonclient/resolution_test.go b/internal/daemon/daemonclient/resolution_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/daemon/daemonclient/resolution_test.go
+@@ -0,0 +1,39 @@
++package daemonclient
++
++import (
++	"bytes"
++	"fmt"
++	"testing"
++
++	"doubletake/internal/airplay"
++)
++
++func TestResolutionClientRequestEnvelopes(t *testing.T) {
++	Sent = nil
++	client := New("unused")
++	enabled := true
++	volume := 30
++	maximum := airplay.VideoSize{Width: 1920, Height: 1080}
++	_, err := client.ConnectWithOptions("192.0.2.10", 0, "credential-canary", &enabled, &volume, &maximum, "A")
++	if err != nil {
++		t.Fatal(err)
++	}
++	maximum.Width = 1280
++	_, err = client.DisconnectAttempt("192.0.2.10", "A", true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := []string{
++		"{\"cmd\":\"connect\",\"target\":\"192.0.2.10\",\"pin\":\"credential-canary\",\"audio\":true,\"volume\":30,\"max_resolution\":{\"width\":1920,\"height\":1080},\"attempt_id\":\"A\"}",
++		"{\"cmd\":\"disconnect\",\"target\":\"192.0.2.10\",\"attempt_id\":\"A\",\"resolution_failure_ack\":true}",
++	}
++	if len(Sent) != len(want) {
++		t.Fatal(Sent)
++	}
++	for index, wire := range Sent {
++		if !bytes.Equal(wire, []byte(want[index]+"\n")) {
++			t.Fatalf("wire %s != %s", wire, want[index])
++		}
++	}
++	fmt.Println("TRACE_JSON={\"trace\":\"resolution_client_envelopes\"}")
++}
+diff --git a/internal/daemon/resolution.go b/internal/daemon/resolution.go
+new file mode 100644
+--- /dev/null
++++ b/internal/daemon/resolution.go
+@@ -0,0 +1,492 @@
++package daemon
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"sort"
++	"time"
++
++	"doubletake/internal/airplay"
++)
++
++type DisconnectOutcome string
++
++const (
++	DisconnectActiveStopped       DisconnectOutcome = "active_stopped"
++	DisconnectFailureAcknowledged DisconnectOutcome = "failure_acknowledged"
++	DisconnectAlreadyRetired      DisconnectOutcome = "already_retired"
++	DisconnectAttemptMismatch     DisconnectOutcome = "attempt_mismatch"
++)
++
++type ResolutionFailure struct {
++	Target    string `json:"target"`
++	AttemptID string `json:"attempt_id"`
++	Code      string `json:"code"`
++}
++
++type resolutionAttemptKey struct {
++	target    string
++	attemptID string
++}
++
++type resolutionCompletion struct {
++	priorOutcome DisconnectOutcome
++	completedAt  time.Time
++}
++
++type resolutionRelease struct {
++	done    chan struct{}
++	entry   *activeStream
++	outcome DisconnectOutcome
++}
++
++const resolutionDisconnectTimeout = 4 * time.Second
++
++func copyVideoSize(value *airplay.VideoSize) *airplay.VideoSize {
++	if value == nil {
++		return nil
++	}
++	copy := *value
++	return &copy
++}
++
++func validAttemptID(value string) bool {
++	if len(value) < 1 || len(value) > 128 {
++		return false
++	}
++	isAlphaNumeric := func(char byte) bool {
++		return char >= 'A' && char <= 'Z' || char >= 'a' && char <= 'z' || char >= '0' && char <= '9'
++	}
++	if !isAlphaNumeric(value[0]) {
++		return false
++	}
++	for index := 1; index < len(value); index++ {
++		char := value[index]
++		if !isAlphaNumeric(char) && char != '.' && char != '_' && char != '-' {
++			return false
++		}
++	}
++	return true
++}
++
++func hasResolutionControlMember(raw []byte) bool {
++	var fields map[string]json.RawMessage
++	if json.Unmarshal(raw, &fields) != nil {
++		return false
++	}
++	_, maximum := fields["max_resolution"]
++	_, attempt := fields["attempt_id"]
++	_, acknowledgement := fields["resolution_failure_ack"]
++	return maximum || attempt || acknowledgement
++}
++
++func invalidResolutionRequest() (Request, error) {
++	return Request{}, errors.New("invalid_input")
++}
++
++func decodeResolutionControlRequest(raw []byte) (Request, error) {
++	if err := rejectDuplicateJSONMembers(raw); err != nil {
++		return invalidResolutionRequest()
++	}
++	var fields map[string]json.RawMessage
++	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
++		return invalidResolutionRequest()
++	}
++	var request Request
++	if err := json.Unmarshal(raw, &request); err != nil {
++		return invalidResolutionRequest()
++	}
++	if request.Cmd == "connect" {
++		allowed := map[string]bool{"cmd": true, "target": true, "port": true, "pin": true, "audio": true, "volume": true, "max_resolution": true, "attempt_id": true}
++		if !hasOnlyMembers(fields, allowed) {
++			return invalidResolutionRequest()
++		}
++		if err := validateOptionalString(fields, "target", &request.Target); err != nil {
++			return invalidResolutionRequest()
++		}
++		if err := validateOptionalString(fields, "pin", &request.Pin); err != nil {
++			return invalidResolutionRequest()
++		}
++		if err := validateOptionalInt(fields, "port", &request.Port); err != nil || request.Port < 0 {
++			return invalidResolutionRequest()
++		}
++		if rawValue, ok := fields["audio"]; ok {
++			if bytes.Equal(bytes.TrimSpace(rawValue), []byte("true")) {
++				value := true
++				request.Audio = &value
++			} else if bytes.Equal(bytes.TrimSpace(rawValue), []byte("false")) {
++				value := false
++				request.Audio = &value
++			} else {
++				return invalidResolutionRequest()
++			}
++		}
++		if rawValue, ok := fields["volume"]; ok {
++			value, valid := exactJSONInt(rawValue)
++			if !valid || value < 0 || value > 100 {
++				return invalidResolutionRequest()
++			}
++			request.Volume = &value
++		}
++		if _, ok := fields["attempt_id"]; ok {
++			if err := validateOptionalString(fields, "attempt_id", &request.AttemptID); err != nil || !validAttemptID(request.AttemptID) {
++				return invalidResolutionRequest()
++			}
++		}
++		if _, ok := fields["max_resolution"]; ok {
++			maximum, valid := decodeMaximum(fields["max_resolution"])
++			if !valid {
++				return invalidResolutionRequest()
++			}
++			request.MaxResolution = &maximum
++			if request.Target == "" || request.AttemptID == "" {
++				return invalidResolutionRequest()
++			}
++		}
++		return request, nil
++	}
++	if request.Cmd == "disconnect" {
++		allowed := map[string]bool{"cmd": true, "target": true, "attempt_id": true, "resolution_failure_ack": true}
++		if !hasOnlyMembers(fields, allowed) {
++			return invalidResolutionRequest()
++		}
++		if validateOptionalString(fields, "target", &request.Target) != nil || request.Target == "" {
++			return invalidResolutionRequest()
++		}
++		if validateOptionalString(fields, "attempt_id", &request.AttemptID) != nil || !validAttemptID(request.AttemptID) {
++			return invalidResolutionRequest()
++		}
++		if rawValue, ok := fields["resolution_failure_ack"]; ok {
++			if !bytes.Equal(bytes.TrimSpace(rawValue), []byte("true")) {
++				return invalidResolutionRequest()
++			}
++			request.ResolutionFailureAck = true
++		}
++		return request, nil
++	}
++	return invalidResolutionRequest()
++}
++
++func hasOnlyMembers(fields map[string]json.RawMessage, allowed map[string]bool) bool {
++	for name := range fields {
++		if !allowed[name] {
++			return false
++		}
++	}
++	return true
++}
++
++func validateOptionalString(fields map[string]json.RawMessage, name string, target *string) error {
++	raw, present := fields[name]
++	if !present {
++		return nil
++	}
++	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, target) != nil {
++		return errors.New("invalid_input")
++	}
++	return nil
++}
++
++func validateOptionalInt(fields map[string]json.RawMessage, name string, target *int) error {
++	raw, present := fields[name]
++	if !present {
++		return nil
++	}
++	value, valid := exactJSONInt(raw)
++	if !valid {
++		return errors.New("invalid_input")
++	}
++	*target = value
++	return nil
++}
++
++func exactJSONInt(raw json.RawMessage) (int, bool) {
++	trimmed := bytes.TrimSpace(raw)
++	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
++		return 0, false
++	}
++	var value int
++	if err := json.Unmarshal(trimmed, &value); err != nil {
++		return 0, false
++	}
++	return value, true
++}
++
++func decodeMaximum(raw json.RawMessage) (airplay.VideoSize, bool) {
++	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
++		return airplay.VideoSize{}, false
++	}
++	var fields map[string]json.RawMessage
++	if json.Unmarshal(raw, &fields) != nil || len(fields) != 2 {
++		return airplay.VideoSize{}, false
++	}
++	width, widthOK := exactJSONInt(fields["width"])
++	height, heightOK := exactJSONInt(fields["height"])
++	if !widthOK || !heightOK {
++		return airplay.VideoSize{}, false
++	}
++	size := airplay.VideoSize{Width: width, Height: height}
++	return size, airplay.ValidateVideoSize(size) == nil
++}
++
++func rejectDuplicateJSONMembers(raw []byte) error {
++	decoder := json.NewDecoder(bytes.NewReader(raw))
++	var visit func() error
++	visit = func() error {
++		token, err := decoder.Token()
++		if err != nil {
++			return err
++		}
++		delimiter, isDelimiter := token.(json.Delim)
++		if !isDelimiter {
++			return nil
++		}
++		switch delimiter {
++		case '{':
++			seen := make(map[string]bool)
++			for decoder.More() {
++				keyToken, keyErr := decoder.Token()
++				if keyErr != nil {
++					return keyErr
++				}
++				key, ok := keyToken.(string)
++				if !ok || seen[key] {
++					return errors.New("duplicate JSON member")
++				}
++				seen[key] = true
++				if err := visit(); err != nil {
++					return err
++				}
++			}
++			_, err = decoder.Token()
++			return err
++		case '[':
++			for decoder.More() {
++				if err := visit(); err != nil {
++					return err
++				}
++			}
++			_, err = decoder.Token()
++			return err
++		default:
++			return errors.New("invalid JSON delimiter")
++		}
++	}
++	if err := visit(); err != nil {
++		return err
++	}
++	var trailing json.RawMessage
++	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
++		return fmt.Errorf("trailing JSON: %v", err)
++	}
++	return nil
++}
++
++func (d *Daemon) invalidResolutionInput(message string) Response {
++	d.mu.Lock()
++	response := d.statusResponseLocked(false, message)
++	response.Code = "invalid_input"
++	d.mu.Unlock()
++	return response
++}
++
++func (d *Daemon) attachResolutionStatusLocked(response *Response) {
++	for index := range response.Streams {
++		stream := &response.Streams[index]
++		entry := d.streams[stream.DeviceIP]
++		if entry == nil || entry.attemptID == "" {
++			continue
++		}
++		stream.AttemptID = entry.attemptID
++		if entry.captureGroup != nil {
++			stream.EffectiveWidth = entry.captureGroup.key.maxWidth
++			stream.EffectiveHeight = entry.captureGroup.key.maxHeight
++		}
++		if entry.session != nil {
++			if size, ok := entry.session.EncodedVideoSize(); ok {
++				stream.VideoWidth = size.Width
++				stream.VideoHeight = size.Height
++			}
++		}
++	}
++	response.ResolutionFailures = make([]ResolutionFailure, 0, len(d.resolutionFailures))
++	for _, failure := range d.resolutionFailures {
++		response.ResolutionFailures = append(response.ResolutionFailures, failure)
++	}
++	sort.Slice(response.ResolutionFailures, func(i, j int) bool {
++		if response.ResolutionFailures[i].Target != response.ResolutionFailures[j].Target {
++			return response.ResolutionFailures[i].Target < response.ResolutionFailures[j].Target
++		}
++		return response.ResolutionFailures[i].AttemptID < response.ResolutionFailures[j].AttemptID
++	})
++}
++
++func disconnectResponse(request Request, outcome DisconnectOutcome, ok bool) Response {
++	return Response{
++		OK:                ok,
++		Target:            request.Target,
++		AttemptID:         request.AttemptID,
++		DisconnectOutcome: outcome,
++	}
++}
++
++func (d *Daemon) disconnectStateLocked(request Request, outcome DisconnectOutcome, ok bool) Response {
++	aggregate := d.statusResponseLocked(ok, "")
++	response := disconnectResponse(request, outcome, ok)
++	response.State = aggregate.State
++	response.Device = aggregate.Device
++	response.DeviceIP = aggregate.DeviceIP
++	response.HasAudio = aggregate.HasAudio
++	response.AudioMuted = aggregate.AudioMuted
++	response.NeedsPIN = aggregate.NeedsPIN
++	response.NeedsCredential = aggregate.NeedsCredential
++	response.CredentialKind = aggregate.CredentialKind
++	response.Streams = aggregate.Streams
++	response.ResolutionFailures = aggregate.ResolutionFailures
++	return response
++}
++
++func (d *Daemon) resolutionCleanupTimeoutLocked(request Request) Response {
++	response := d.statusResponseLocked(false, "cleanup_timeout")
++	response.Target = request.Target
++	response.AttemptID = request.AttemptID
++	response.Code = "cleanup_timeout"
++	response.DisconnectOutcome = ""
++	return response
++}
++
++func (d *Daemon) beginNaturalResolutionLocked(entry *activeStream) {
++	if entry.attemptID == "" {
++		return
++	}
++	key := resolutionAttemptKey{target: entry.deviceIP, attemptID: entry.attemptID}
++	if _, exists := d.resolutionRetiring[key]; exists {
++		return
++	}
++	d.resolutionRetiring[key] = &resolutionRelease{done: entry.streamDone, entry: entry, outcome: DisconnectActiveStopped}
++}
++
++func (d *Daemon) finishNaturalResolution(entry *activeStream) {
++	if entry.attemptID == "" {
++		return
++	}
++	key := resolutionAttemptKey{target: entry.deviceIP, attemptID: entry.attemptID}
++	d.mu.Lock()
++	release := d.resolutionRetiring[key]
++	if release != nil && release.entry == entry {
++		delete(d.resolutionRetiring, key)
++	}
++	if entry.resolutionFailure {
++		d.resolutionFailures[key] = ResolutionFailure{Target: key.target, AttemptID: key.attemptID, Code: "resolution_unsupported"}
++	} else {
++		d.resolutionCompleted[key] = resolutionCompletion{priorOutcome: DisconnectActiveStopped, completedAt: time.Now()}
++	}
++	d.mu.Unlock()
++}
++
++func (d *Daemon) finishResolutionRelease(key resolutionAttemptKey, entry *activeStream, cleanup daemonCleanup, release *resolutionRelease) {
++	cleanup.run()
++	if entry.streamDone != nil {
++		<-entry.streamDone
++	}
++	d.mu.Lock()
++	if current := d.resolutionRetiring[key]; current == release {
++		delete(d.resolutionRetiring, key)
++	}
++	delete(d.resolutionFailures, key)
++	d.resolutionCompleted[key] = resolutionCompletion{priorOutcome: DisconnectActiveStopped, completedAt: time.Now()}
++	release.outcome = DisconnectActiveStopped
++	close(release.done)
++	d.mu.Unlock()
++	d.streamWorkers.Done()
++}
++
++func waitForResolutionRelease(done <-chan struct{}, deadline time.Time) bool {
++	remaining := time.Until(deadline)
++	if remaining <= 0 {
++		return false
++	}
++	timer := time.NewTimer(remaining)
++	defer timer.Stop()
++	select {
++	case <-done:
++		return true
++	case <-timer.C:
++		return false
++	}
++}
++
++func (d *Daemon) handleAttemptDisconnect(request Request) Response {
++	key := resolutionAttemptKey{target: request.Target, attemptID: request.AttemptID}
++	deadline := time.Now().Add(resolutionDisconnectTimeout)
++	var owned *resolutionRelease
++	for {
++		d.mu.Lock()
++		if _, ok := d.resolutionCompleted[key]; ok {
++			if owned != nil {
++				response := d.disconnectStateLocked(request, owned.outcome, true)
++				d.mu.Unlock()
++				return response
++			}
++			response := d.disconnectStateLocked(request, DisconnectAlreadyRetired, true)
++			d.mu.Unlock()
++			return response
++		}
++		if release := d.resolutionRetiring[key]; release != nil {
++			if owned == release {
++				d.mu.Unlock()
++				if !waitForResolutionRelease(release.done, deadline) {
++					d.mu.Lock()
++					response := d.resolutionCleanupTimeoutLocked(request)
++					d.mu.Unlock()
++					return response
++				}
++				continue
++			}
++			d.mu.Unlock()
++			if !waitForResolutionRelease(release.done, deadline) {
++				d.mu.Lock()
++				response := d.resolutionCleanupTimeoutLocked(request)
++				d.mu.Unlock()
++				return response
++			}
++			continue
++		}
++		if entry := d.streams[request.Target]; entry != nil && entry.attemptID == request.AttemptID {
++			cleanup := d.detachStreamLocked(request.Target)
++			release := &resolutionRelease{done: make(chan struct{}), entry: entry, outcome: DisconnectActiveStopped}
++			d.resolutionRetiring[key] = release
++			d.streamWorkers.Add(1)
++			d.mu.Unlock()
++			owned = release
++			go d.finishResolutionRelease(key, entry, cleanup, release)
++			if !waitForResolutionRelease(release.done, deadline) {
++				d.mu.Lock()
++				response := d.resolutionCleanupTimeoutLocked(request)
++				d.mu.Unlock()
++				return response
++			}
++			continue
++		}
++		if failure, ok := d.resolutionFailures[key]; ok {
++			if !request.ResolutionFailureAck {
++				response := d.disconnectStateLocked(request, DisconnectAttemptMismatch, false)
++				d.mu.Unlock()
++				return response
++			}
++			delete(d.resolutionFailures, key)
++			completion := resolutionCompletion{priorOutcome: DisconnectFailureAcknowledged, completedAt: time.Now()}
++			d.resolutionCompleted[key] = completion
++			response := d.disconnectStateLocked(request, DisconnectFailureAcknowledged, true)
++			_ = failure
++			d.mu.Unlock()
++			return response
++		}
++		response := d.disconnectStateLocked(request, DisconnectAttemptMismatch, false)
++		d.mu.Unlock()
++		return response
++	}
++}
+diff --git a/internal/daemon/resolution_test.go b/internal/daemon/resolution_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/daemon/resolution_test.go
+@@ -0,0 +1,507 @@
++package daemon
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++
++	"doubletake/internal/airplay"
++)
++
++func TestDecodeResolutionRequestStrict(t *testing.T) {
++	valid := []string{
++		`{"cmd":"connect","target":"192.0.2.10"}`,
++		`{"cmd":"connect","target":"192.0.2.10","max_resolution":{"width":1920,"height":1080},"attempt_id":"00000000-0000-4000-8000-000000000001"}`,
++		`{"cmd":"connect","target":"192.0.2.10","attempt_id":"00000000-0000-4000-8000-000000000001","pin":"credential-canary"}`,
++		`{"cmd":"disconnect","target":"192.0.2.10","attempt_id":"00000000-0000-4000-8000-000000000001","resolution_failure_ack":true}`,
++	}
++	for _, wire := range valid {
++		request, err := decodeControlRequest(json.NewDecoder(strings.NewReader(wire)))
++		if err != nil || request.Cmd == "" {
++			t.Fatalf("decode %s: %+v %v", wire, request, err)
++		}
++	}
++	invalid := []string{
++		`{"cmd":"connect","target":"192.0.2.10","max_resolution":null,"attempt_id":"A"}`,
++		`{"cmd":"connect","target":"192.0.2.10","max_resolution":{"width":1919,"height":1080},"attempt_id":"A"}`,
++		`{"cmd":"connect","target":"192.0.2.10","max_resolution":{"width":1920,"height":1080,"extra":1},"attempt_id":"A"}`,
++		`{"cmd":"connect","target":"192.0.2.10","max_resolution":{"width":1e3,"height":1080},"attempt_id":"A"}`,
++		`{"cmd":"connect","target":"192.0.2.10","max_resolution":{"width":1920,"height":1080},"attempt_id":"A","extra":false}`,
++		`{"cmd":"connect","target":"192.0.2.10","max_resolution":{"width":1920,"height":1080},"attempt_id":"A","attempt_id":"B"}`,
++		`{"cmd":"status","attempt_id":"A"}`,
++		`{"cmd":"disconnect","target":"192.0.2.10","attempt_id":"A","resolution_failure_ack":false}`,
++	}
++	for _, wire := range invalid {
++		request, err := decodeControlRequest(json.NewDecoder(strings.NewReader(wire)))
++		if err == nil || err.Error() != "invalid_input" {
++			t.Fatalf("accepted %s as %+v, %v", wire, request, err)
++		}
++	}
++	fmt.Println("TRACE_JSON={\"trace\":\"resolution_decoder\"}")
++}
++
++func resolutionTestDaemon(entries ...*activeStream) *Daemon {
++	daemon := &Daemon{
++		streams:             make(map[string]*activeStream),
++		captureGroups:       make(map[videoCaptureKey]*videoCaptureGroup),
++		resolutionFailures:  make(map[resolutionAttemptKey]ResolutionFailure),
++		resolutionCompleted: make(map[resolutionAttemptKey]resolutionCompletion),
++		resolutionRetiring:  make(map[resolutionAttemptKey]*resolutionRelease),
++	}
++	for _, entry := range entries {
++		daemon.streams[entry.deviceIP] = entry
++	}
++	return daemon
++}
++
++func resolutionTestEntry(target, attempt string, done chan struct{}) *activeStream {
++	return &activeStream{
++		device: "TV", deviceIP: target, attemptID: attempt,
++		maxResolution: &airplay.VideoSize{Width: 1920, Height: 1080},
++		state:         StateStreaming, volumeState: "unrequested", audioClosed: true,
++		cancelFn: func() {}, streamDone: done,
++	}
++}
++
++func TestDisconnectAttemptActiveAndDetachedFailure(t *testing.T) {
++	target := "192.0.2.10"
++	attempt := "00000000-0000-4000-8000-000000000001"
++	done := make(chan struct{})
++	close(done)
++	daemon := resolutionTestDaemon(resolutionTestEntry(target, attempt, done))
++	active := daemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt})
++	if !active.OK || active.DisconnectOutcome != DisconnectActiveStopped {
++		t.Fatalf("active stop: %+v", active)
++	}
++	fmt.Printf("TRACE_JSON={\"trace\":\"active_stopped\",\"ok\":%t,\"target\":%q,\"attempt_id\":%q,\"disconnect_outcome\":%q}\n", active.OK, active.Target, active.AttemptID, active.DisconnectOutcome)
++
++	daemon = resolutionTestDaemon()
++	key := resolutionAttemptKey{target: target, attemptID: attempt}
++	daemon.resolutionFailures[key] = ResolutionFailure{Target: target, AttemptID: attempt, Code: "resolution_unsupported"}
++	repeatedStatus := daemon.handleStatus()
++	if len(repeatedStatus.ResolutionFailures) != 1 {
++		t.Fatalf("status consumed detached failure: %+v", repeatedStatus)
++	}
++	acknowledged := daemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true})
++	if !acknowledged.OK || acknowledged.DisconnectOutcome != DisconnectFailureAcknowledged {
++		t.Fatalf("failure acknowledgement: %+v", acknowledged)
++	}
++	fmt.Printf("TRACE_JSON={\"trace\":\"failure_acknowledged\",\"ok\":%t,\"target\":%q,\"attempt_id\":%q,\"disconnect_outcome\":%q}\n", acknowledged.OK, acknowledged.Target, acknowledged.AttemptID, acknowledged.DisconnectOutcome)
++}
++
++func TestDisconnectAttemptLostReplyThenNewerAttempt(t *testing.T) {
++	target := "192.0.2.10"
++	attempt := "00000000-0000-4000-8000-000000000001"
++	newer := "00000000-0000-4000-8000-000000000002"
++	key := resolutionAttemptKey{target: target, attemptID: attempt}
++	daemon := resolutionTestDaemon()
++	daemon.resolutionFailures[key] = ResolutionFailure{Target: target, AttemptID: attempt, Code: "resolution_unsupported"}
++	_ = daemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true})
++	if _, ok := daemon.resolutionCompleted[key]; !ok {
++		t.Fatal("completion_evidence_missing")
++	}
++	entry := resolutionTestEntry(target, newer, make(chan struct{}))
++	close(entry.streamDone)
++	daemon.streams[target] = entry
++	if _, ok := daemon.resolutionCompleted[key]; !ok {
++		t.Fatal("completion_evidence_missing")
++	}
++	before := *entry
++	retry := daemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true})
++	if retry.DisconnectOutcome != DisconnectAlreadyRetired {
++		t.Fatal("completed_attempt_checked_after_active_target")
++	}
++	if daemon.streams[target] != entry || entry.attemptID != newer || entry.state != before.state || entry.cancelFn == nil {
++		t.Fatal("newer resources changed")
++	}
++	if _, ok := daemon.resolutionFailures[key]; ok {
++		t.Fatal("acknowledged failure remained visible")
++	}
++	fmt.Printf("TRACE_JSON={\"trace\":\"lost_reply_newer_attempt\",\"disconnect_outcome\":%q,\"active_attempt_id\":%q,\"newer_attempt_id\":%q,\"newer_resources_unchanged\":true}\n", retry.DisconnectOutcome, entry.attemptID, newer)
++	fmt.Printf("TRACE_JSON={\"trace\":\"already_retired\",\"ok\":%t,\"target\":%q,\"attempt_id\":%q,\"disconnect_outcome\":%q}\n", retry.OK, retry.Target, retry.AttemptID, retry.DisconnectOutcome)
++}
++
++func TestDisconnectUnknownAttemptDoesNotMutate(t *testing.T) {
++	target := "192.0.2.10"
++	done := make(chan struct{})
++	close(done)
++	entry := resolutionTestEntry(target, "00000000-0000-4000-8000-000000000002", done)
++	daemon := resolutionTestDaemon(entry)
++	response := daemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: "00000000-0000-4000-8000-000000000099"})
++	if response.OK || response.DisconnectOutcome != DisconnectAttemptMismatch {
++		t.Fatal("unknown_attempt_not_mismatch")
++	}
++	wrongTarget := daemon.handleDisconnect(Request{Cmd: "disconnect", Target: "192.0.2.99", AttemptID: "00000000-0000-4000-8000-000000000002"})
++	if wrongTarget.OK || wrongTarget.DisconnectOutcome != DisconnectAttemptMismatch {
++		t.Fatal("wrong target borrowed attempt evidence")
++	}
++	if daemon.streams[target] != entry || len(daemon.resolutionCompleted) != 0 || len(daemon.resolutionFailures) != 0 {
++		t.Fatal("unknown attempt mutated state")
++	}
++	fmt.Printf("TRACE_JSON={\"trace\":\"unknown_attempt\",\"disconnect_outcome\":%q,\"newer_resources_unchanged\":true}\n", response.DisconnectOutcome)
++	fmt.Printf("TRACE_JSON={\"trace\":\"attempt_mismatch\",\"ok\":%t,\"target\":%q,\"attempt_id\":%q,\"disconnect_outcome\":%q}\n", response.OK, response.Target, response.AttemptID, response.DisconnectOutcome)
++}
++
++func TestDisconnectAttemptJoinsInProgressCleanup(t *testing.T) {
++	target := "192.0.2.10"
++	attempt := "00000000-0000-4000-8000-000000000001"
++	done := make(chan struct{})
++	daemon := resolutionTestDaemon(resolutionTestEntry(target, attempt, done))
++	first := make(chan Response, 1)
++	second := make(chan Response, 1)
++	go func() {
++		first <- daemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt})
++	}()
++	await(t, func() bool {
++		daemon.mu.Lock()
++		defer daemon.mu.Unlock()
++		return daemon.resolutionRetiring[resolutionAttemptKey{target: target, attemptID: attempt}] != nil
++	})
++	if !daemon.mu.TryLock() {
++		t.Fatal("disconnect waited while holding daemon mutex")
++	}
++	daemon.mu.Unlock()
++	go func() {
++		second <- daemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt})
++	}()
++	select {
++	case response := <-first:
++		t.Fatalf("first returned before cleanup: %+v", response)
++	case <-time.After(20 * time.Millisecond):
++	}
++	close(done)
++	firstResponse := <-first
++	secondResponse := <-second
++	if firstResponse.DisconnectOutcome != DisconnectActiveStopped || secondResponse.DisconnectOutcome != DisconnectAlreadyRetired {
++		t.Fatal(firstResponse, secondResponse)
++	}
++	daemon.streamWorkers.Wait()
++}
++
++func TestResolutionCompletionEvidenceLifetime(t *testing.T) {
++	target := "192.0.2.10"
++	attempt := "00000000-0000-4000-8000-000000000001"
++	key := resolutionAttemptKey{target: target, attemptID: attempt}
++	firstDaemon := resolutionTestDaemon()
++	firstDaemon.resolutionFailures[key] = ResolutionFailure{Target: target, AttemptID: attempt, Code: "resolution_unsupported"}
++	if response := firstDaemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true}); !response.OK {
++		t.Fatal(response)
++	}
++	if _, ok := firstDaemon.resolutionCompleted[key]; !ok {
++		t.Fatal("completion_evidence_missing")
++	}
++	reused := firstDaemon.handleConnect(Request{Cmd: "connect", Target: target, MaxResolution: &airplay.VideoSize{Width: 1920, Height: 1080}, AttemptID: attempt})
++	if reused.OK || reused.Error != "attempt_reused" {
++		t.Fatal("retired pair was reusable", reused)
++	}
++	replacementDaemon := resolutionTestDaemon()
++	replacement := replacementDaemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true})
++	if replacement.OK || replacement.DisconnectOutcome != DisconnectAttemptMismatch {
++		t.Fatal("completion crossed daemon instance", replacement)
++	}
++}
++
++func TestResolutionFailurePublishedAfterCleanup(t *testing.T) {
++	target := "192.0.2.10"
++	attempt := "00000000-0000-4000-8000-000000000001"
++	entry := resolutionTestEntry(target, attempt, make(chan struct{}))
++	close(entry.streamDone)
++	entry.resolutionFailure = true
++	daemon := resolutionTestDaemon(entry)
++	key := resolutionAttemptKey{target: target, attemptID: attempt}
++	daemon.mu.Lock()
++	daemon.beginNaturalResolutionLocked(entry)
++	cleanup := daemon.detachStreamLocked(target)
++	daemon.mu.Unlock()
++	cleanup.run()
++	daemon.finishNaturalResolution(entry)
++	status := daemon.handleStatus()
++	if len(status.ResolutionFailures) != 1 || status.ResolutionFailures[0].Code != "resolution_unsupported" {
++		t.Fatal(status)
++	}
++	encoded, err := json.Marshal(status)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := daemon.resolutionCompleted[key]; ok {
++		t.Fatal("failed resolution was prematurely completed")
++	}
++	fmt.Printf("TRACE_JSON={\"trace\":\"failure_published_after_cleanup\",\"cleanup_finished\":true,\"failure_code\":\"resolution_unsupported\",\"attempt_id\":%q,\"status\":%s}\n", attempt, encoded)
++}
++
++func TestResolutionStatusEnvelopes(t *testing.T) {
++	target := "192.0.2.10"
++	attempt := "00000000-0000-4000-8000-000000000001"
++	session, err := airplay.ProofSizedSession(airplay.VideoSize{Width: 1000, Height: 562}, airplay.VideoSize{Width: 1000, Height: 1000}, 996, 560)
++	if err != nil {
++		t.Fatal(err)
++	}
++	source := &airplay.SourceInfo{Type: 1, Width: 1920, Height: 1080, X: 0, Y: 0, HasPosition: true}
++	group := &videoCaptureGroup{key: videoCaptureKey{maxWidth: 1000, maxHeight: 562, codec: airplay.VideoCodecH264}, source: source}
++	entry := resolutionTestEntry(target, attempt, make(chan struct{}))
++	entry.captureGroup = group
++	entry.session = session
++	daemon := resolutionTestDaemon(entry)
++	status := daemon.handleStatus()
++	encoded, err := json.Marshal(status)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var actual map[string]interface{}
++	if err := json.Unmarshal(encoded, &actual); err != nil {
++		t.Fatal(err)
++	}
++	stream := actual["streams"].([]interface{})[0].(map[string]interface{})
++	if stream["effective_width"] != float64(1000) || stream["video_width"] != float64(996) || stream["source"].(map[string]interface{})["width"] != float64(1920) {
++		t.Fatal(string(encoded))
++	}
++	fmt.Printf("TRACE_JSON={\"trace\":\"status_actual_size\",\"source_width\":1920,\"source_height\":1080,\"effective_width\":1000,\"effective_height\":562,\"video_width\":996,\"video_height\":560,\"status\":%s}\n", encoded)
++}
++
++type proofVideoCandidate struct {
++	width  int
++	height int
++	codec  airplay.VideoCodec
++}
++
++type proofSetupResult struct {
++	setupCalls int
++	maximums   []airplay.VideoSize
++	prepared   []airplay.VideoSize
++	codecs     []airplay.VideoCodec
++	daemon     *Daemon
++	entry      *activeStream
++	other      *activeStream
++}
++
++func runProductionConnectAndStream(t *testing.T, mode string, maximum airplay.VideoSize, candidates []proofVideoCandidate, existing *videoCaptureGroup, other *activeStream) proofSetupResult {
++	t.Helper()
++	target := "192.0.2.10"
++	attempt := "00000000-0000-4000-8000-000000000001"
++	entry := resolutionTestEntry(target, attempt, make(chan struct{}))
++	entry.state = StateConnecting
++	entry.audioClosed = true
++	entry.credentialCh = make(chan string, 1)
++	if mode == "digest" {
++		entry.credentialCh <- "credential-canary"
++	}
++	daemon := resolutionTestDaemon(entry)
++	daemon.cfg = Config{NoAudio: true, VideoCodec: airplay.VideoCodecAuto}
++	daemon.captureGroups = make(map[videoCaptureKey]*videoCaptureGroup)
++	if existing != nil {
++		daemon.captureGroups[existing.key] = existing
++	}
++	if other != nil {
++		daemon.streams[other.deviceIP] = other
++		other.captureGroup = existing
++	}
++
++	result := proofSetupResult{daemon: daemon, entry: entry, other: other}
++	priorSetup := airplay.ProofSetup
++	priorGroupKeys := ProofGroupKeys
++	priorGroupError := ProofGroupErrorCodec
++	priorOnCapture := ProofOnCapture
++	ProofGroupKeys = nil
++	ProofGroupErrorCodec = ""
++	ProofOnCapture = func(width, height int, codec airplay.VideoCodec) {
++		result.prepared = append(result.prepared, airplay.VideoSize{Width: width, Height: height})
++		result.codecs = append(result.codecs, codec)
++		if width > maximum.Width || height > maximum.Height {
++			message := "refresh_effective_width_exceeded_maximum"
++			if mode == "fallback" {
++				message = "fallback_effective_width_exceeded_maximum"
++			}
++			if mode == "digest" {
++				message = "digest_effective_width_exceeded_maximum"
++			}
++			t.Fatal(message)
++		}
++	}
++	if mode == "fallback" {
++		ProofGroupErrorCodec = airplay.VideoCodecHEVC
++	}
++	airplay.ProofSetup = func(cfg airplay.StreamConfig, prepare func(int, int, airplay.VideoCodec) (airplay.VideoPreparationResult, error)) (*airplay.MirrorSession, error) {
++		result.setupCalls++
++		if cfg.MaxResolution == nil {
++			t.Fatal("connect_setup_dropped_maximum")
++		}
++		result.maximums = append(result.maximums, *cfg.MaxResolution)
++		if mode == "digest" && result.setupCalls == 1 {
++			return nil, airplay.ErrCredentialsRequired
++		}
++		for _, candidate := range candidates {
++			fitted, err := airplay.FitVideoSize(airplay.VideoSize{Width: candidate.width, Height: candidate.height}, cfg.MaxResolution)
++			if err != nil {
++				return nil, err
++			}
++			if _, err := prepare(fitted.Width, fitted.Height, candidate.codec); err != nil {
++				if mode == "fallback" && candidate.codec == airplay.VideoCodecHEVC {
++					continue
++				}
++				return nil, err
++			}
++		}
++		return airplay.ProofSession(nil, "unrequested", nil), nil
++	}
++	t.Cleanup(func() {
++		airplay.ProofSetup = priorSetup
++		ProofGroupKeys = priorGroupKeys
++		ProofGroupErrorCodec = priorGroupError
++		ProofOnCapture = priorOnCapture
++	})
++	daemon.connectAndStream(context.Background(), entry, target, 7000, "")
++	result.setupCalls = len(result.maximums)
++	return result
++}
++
++func TestResolutionSnapshotAndCredentialResume(t *testing.T) {
++	original := &airplay.VideoSize{Width: 1920, Height: 1080}
++	snapshot := copyVideoSize(original)
++	original.Width = 1280
++	if snapshot == original || snapshot.Width != 1920 {
++		t.Fatal("resolution policy snapshot was mutable")
++	}
++	target := "192.0.2.10"
++	attempt := "00000000-0000-4000-8000-000000000001"
++	entry := resolutionTestEntry(target, attempt, make(chan struct{}))
++	entry.state = StatePINRequired
++	entry.credentialCh = make(chan string, 1)
++	daemon := resolutionTestDaemon(entry)
++	response := daemon.handleConnect(Request{Cmd: "connect", Target: target, AttemptID: attempt, Pin: "credential-canary"})
++	if !response.OK || entry.attemptID != attempt || entry.maxResolution == nil || *entry.maxResolution != *snapshot {
++		t.Fatal(response)
++	}
++	if credential := <-entry.credentialCh; credential != "credential-canary" {
++		t.Fatal("exact resume did not deliver its credential")
++	}
++	entry.state = StatePINRequired
++	stale := daemon.handleConnect(Request{Cmd: "connect", Target: target, AttemptID: "00000000-0000-4000-8000-000000000099", Pin: "wrong-attempt"})
++	if stale.Error != "stale_start_options" || entry.state != StatePINRequired || len(entry.credentialCh) != 0 {
++		t.Fatal(stale)
++	}
++	empty := resolutionTestDaemon()
++	freshIDOnly := empty.handleConnect(Request{Cmd: "connect", Target: target, AttemptID: attempt, Pin: "credential-canary"})
++	if freshIDOnly.Error != "stale_start_options" || len(empty.streams) != 0 {
++		t.Fatal(freshIDOnly)
++	}
++	fmt.Printf("TRACE_JSON={\"trace\":\"snapshot_preserves_cap\",\"attempt_id\":%q,\"maximum_width\":%d}\n", attempt, snapshot.Width)
++}
++
++func TestResolutionFitAfterRefreshFallbackAndDigestRetry(t *testing.T) {
++	maximum := airplay.VideoSize{Width: 1920, Height: 1080}
++	tests := []struct {
++		name       string
++		mode       string
++		candidates []proofVideoCandidate
++	}{
++		{"refresh", "refresh", []proofVideoCandidate{{3840, 2160, airplay.VideoCodecH264}, {32768, 18432, airplay.VideoCodecH264}}},
++		{"fallback", "fallback", []proofVideoCandidate{{3840, 2160, airplay.VideoCodecHEVC}, {1920, 1080, airplay.VideoCodecH264}}},
++		{"digest", "digest", []proofVideoCandidate{{3840, 2160, airplay.VideoCodecH264}, {32768, 18432, airplay.VideoCodecH264}}},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			result := runProductionConnectAndStream(t, test.mode, maximum, test.candidates, nil, nil)
++			if len(result.prepared) == 0 {
++				t.Fatal("no capture preparation observed")
++			}
++			if test.mode == "digest" && result.setupCalls != 2 {
++				t.Fatal("digest retry did not make a second setup call")
++			}
++			if test.mode != "digest" && result.setupCalls != 1 {
++				t.Fatal("unexpected setup retry count", result.setupCalls)
++			}
++			for _, snapshot := range result.maximums {
++				if snapshot != maximum {
++					t.Fatal("setup retry changed cap", snapshot)
++				}
++			}
++			trace := test.name + "_preserves_cap"
++			effective := result.prepared[len(result.prepared)-1]
++			if test.name == "digest" {
++				fmt.Printf("TRACE_JSON={\"trace\":%q,\"attempt_id\":%q,\"expected_attempt_id\":%q,\"digest_effective_width\":%d,\"maximum_width\":%d}\n", trace, result.entry.attemptID, result.entry.attemptID, effective.Width, maximum.Width)
++			} else {
++				fmt.Printf("TRACE_JSON={\"trace\":%q,\"attempt_id\":%q,\"expected_attempt_id\":%q,\"effective_width\":%d,\"maximum_width\":%d}\n", trace, result.entry.attemptID, result.entry.attemptID, effective.Width, maximum.Width)
++			}
++		})
++	}
++}
++
++func TestResolutionCaptureGroupsAndEncodedSize(t *testing.T) {
++	t.Run("changed_fitted_key", func(t *testing.T) {
++		target := "192.0.2.20"
++		oldKey := videoCaptureKey{maxWidth: 1920, maxHeight: 1080, codec: airplay.VideoCodecH264}
++		oldGroup := &videoCaptureGroup{key: oldKey, broadcast: &airplay.BroadcastCapture{}}
++		other := resolutionTestEntry(target, "00000000-0000-4000-8000-000000000002", make(chan struct{}))
++		result := runProductionConnectAndStream(t, "changed", airplay.VideoSize{Width: 1920, Height: 1080}, []proofVideoCandidate{{1920, 1080, airplay.VideoCodecH264}, {1280, 720, airplay.VideoCodecH264}}, oldGroup, other)
++		newKey := normalizedVideoCaptureKey(1280, 720, airplay.VideoCodecH264)
++		if oldKey == newKey {
++			t.Fatal("changed_fitted_key_reused")
++		}
++		if len(ProofGroupKeys) != 1 || ProofGroupKeys[0] != newKey {
++			t.Fatal("new fitted key did not create an isolated group", ProofGroupKeys)
++		}
++		if result.daemon.captureGroups[oldKey] != oldGroup || other.captureGroup != oldGroup {
++			t.Fatal("unaffected member lost its original group")
++		}
++		fmt.Printf("TRACE_JSON={\"trace\":\"changed_fitted_key\",\"old_group_id\":\"1920x1080-h264\",\"new_group_id\":\"1280x720-h264\",\"unaffected_member_group_id\":\"1920x1080-h264\"}\n")
++	})
++}
++
++func TestDisconnectOutcomeSerializerEnvelopes(t *testing.T) {
++	target := "192.0.2.10"
++	attempt := "00000000-0000-4000-8000-000000000001"
++	newer := "00000000-0000-4000-8000-000000000002"
++
++	activeDone := make(chan struct{})
++	close(activeDone)
++	activeDaemon := resolutionTestDaemon(resolutionTestEntry(target, attempt, activeDone))
++	active := activeDaemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt})
++
++	failureDaemon := resolutionTestDaemon()
++	key := resolutionAttemptKey{target: target, attemptID: attempt}
++	failureDaemon.resolutionFailures[key] = ResolutionFailure{Target: target, AttemptID: attempt, Code: "resolution_unsupported"}
++	failure := failureDaemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true})
++	failureDaemon.streams[target] = resolutionTestEntry(target, newer, make(chan struct{}))
++	close(failureDaemon.streams[target].streamDone)
++	already := failureDaemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true})
++
++	mismatchDaemon := resolutionTestDaemon(resolutionTestEntry(target, newer, make(chan struct{})))
++	close(mismatchDaemon.streams[target].streamDone)
++	mismatch := mismatchDaemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true})
++	responses := []Response{active, failure, already, mismatch}
++	encoded, err := json.Marshal(responses)
++	if err != nil {
++		t.Fatal(err)
++	}
++	fmt.Printf("TRACE_JSON={\"trace\":\"disconnect_outcomes\",\"outcomes\":%s}\n", encoded)
++}
++
++func TestDisconnectAttemptTimeoutRetainsOwner(t *testing.T) {
++	target := "192.0.2.10"
++	attempt := "00000000-0000-4000-8000-000000000001"
++	done := make(chan struct{})
++	entry := resolutionTestEntry(target, attempt, done)
++	daemon := resolutionTestDaemon(entry)
++	response := daemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true})
++	if response.OK || response.Code != "cleanup_timeout" || response.DisconnectOutcome != "" || response.Target != target || response.AttemptID != attempt {
++		t.Fatal("cleanup timeout envelope was not exact", response)
++	}
++	key := resolutionAttemptKey{target: target, attemptID: attempt}
++	daemon.mu.Lock()
++	_, ownerRetained := daemon.resolutionRetiring[key]
++	_, completionPublished := daemon.resolutionCompleted[key]
++	daemon.mu.Unlock()
++	if !ownerRetained || completionPublished {
++		t.Fatal("timeout retired an in-progress owner")
++	}
++	close(done)
++	daemon.streamWorkers.Wait()
++	retry := daemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true})
++	if !retry.OK || retry.DisconnectOutcome != DisconnectAlreadyRetired {
++		t.Fatal(retry)
++	}
++	fmt.Printf("TRACE_JSON={\"trace\":\"cleanup_timeout_retry\",\"timeout_code\":%q,\"retry_outcome\":%q}\n", response.Code, retry.DisconnectOutcome)
++}
