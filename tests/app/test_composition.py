@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import pytest
 
 import asyncio
 
-from airplay_linux.app import parse_args
+from airplay_linux.app import _roots, parse_args
 from airplay_linux.diagnostics import diagnostic
-from airplay_linux.domain.resources import Err, ErrorCode, Ok
+from airplay_linux.domain.resources import Err, ErrorCode, MirrorVideoPolicy, Ok, Size
 from airplay_linux.runtime import RuntimeConfig, build_runtime, compose_handlers, compose_manager
 from airplay_linux.session import ManagerDeps, Route
 from airplay_linux.session.testing import SessionRig
@@ -18,6 +19,117 @@ def test_parse_args_diagnostics_is_read_only_command() -> None:
     args = parse_args(["--diagnostics"])
     assert args.diagnostics
     assert not args.check_environment
+
+
+def test_mirror_max_resolution_cli_parses_policy(tmp_path: Path):
+    omitted = parse_args(["--state-root", str(tmp_path / "state"), "--runtime-root", str(tmp_path / "run")])
+    assert _roots(omitted).mirror_video_policy == MirrorVideoPolicy()
+    args = parse_args([
+        "--mirror-max-resolution", "0001920x001080",
+        "--state-root", str(tmp_path / "state"), "--runtime-root", str(tmp_path / "run"),
+    ])
+    assert args.mirror_max_resolution == MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    assert _roots(args).mirror_video_policy.max_size == Size(width=1920, height=1080)
+
+
+@pytest.mark.parametrize("value", [
+    "auto", "1920X1080", "1920*1080", "+1920x1080", "1920x+1080",
+    "1920.0x1080", "1e3x1080", "1_920x1080", "١٩٢٠x١٠٨٠",
+    "1920", "x1080", "1920x", "1920x1080x720", "0x1080", "1921x1080",
+    "000000000000000000001920x1080",
+    "00000000000000001920x1080", "1920x00000000000000001080",
+])
+def test_mirror_max_resolution_cli_rejects_before_composition(value, capsys):
+    with pytest.raises(SystemExit) as raised:
+        parse_args(["--mirror-max-resolution", value])
+    assert raised.value.code == 2
+    assert "mirror maximum resolution must be WIDTHxHEIGHT with even dimensions from 2 to 16384" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", [
+    "00000000000000001920x1080",
+    "1920x00000000000000001080",
+])
+def test_mirror_max_resolution_cli_rejects_each_exact_20_digit_operand(value):
+    with pytest.raises(SystemExit) as raised:
+        parse_args(["--mirror-max-resolution", value])
+    assert raised.value.code == 2
+
+
+def test_mirror_max_resolution_cli_accepts_a_19_digit_zero_padded_operand():
+    args = parse_args(["--mirror-max-resolution", "0000000000000001920x1080"])
+    assert args.mirror_max_resolution == MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+
+
+@pytest.mark.parametrize("value", [
+    "1x1080", "1920x1", "1920x0", "16386x1080", "1920x16386",
+    "1920x1081", " 1920x1080", "1920x1080 ", "1920x１０８０",
+])
+def test_mirror_max_resolution_cli_rejects_invalid_dimension_bounds_and_grammar(value, capsys):
+    with pytest.raises(SystemExit) as raised:
+        parse_args(["--mirror-max-resolution", value])
+    assert raised.value.code == 2
+    assert "mirror maximum resolution must be WIDTHxHEIGHT with even dimensions from 2 to 16384" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["2x2", "16384x16384"])
+def test_mirror_max_resolution_cli_accepts_dimension_boundaries(value):
+    args = parse_args(["--mirror-max-resolution", value])
+    dimension = 2 if value == "2x2" else 16384
+    assert args.mirror_max_resolution == MirrorVideoPolicy(
+        max_size=Size(width=dimension, height=dimension),
+    )
+
+
+@pytest.mark.parametrize("value", [None, 1920, b"1920x1080"])
+def test_mirror_max_resolution_converter_rejects_non_strings(value):
+    import argparse
+    from airplay_linux import app
+
+    with pytest.raises(argparse.ArgumentTypeError, match=(
+        "mirror maximum resolution must be WIDTHxHEIGHT with even dimensions from 2 to 16384"
+    )):
+        app._parse_mirror_max_resolution(value)
+
+
+@pytest.mark.parametrize("invalid", [None, object(), Size(width=1920, height=1080)])
+def test_runtime_config_and_manager_deps_require_exact_mirror_policy(tmp_path, invalid):
+    with pytest.raises(TypeError, match="mirror_video_policy"):
+        RuntimeConfig(
+            state_root=tmp_path / "state", runtime_root=tmp_path / "run",
+            mirror_video_policy=invalid,
+        )
+    with pytest.raises(TypeError, match="mirror_video_policy"):
+        replace(SessionRig().deps, mirror_video_policy=invalid)
+
+
+def test_runtime_config_and_manager_deps_reject_mirror_policy_subclass(tmp_path):
+    class PolicySubclass(MirrorVideoPolicy):
+        pass
+
+    policy = PolicySubclass()
+    with pytest.raises(TypeError, match="mirror_video_policy"):
+        RuntimeConfig(
+            state_root=tmp_path / "state", runtime_root=tmp_path / "run",
+            mirror_video_policy=policy,
+        )
+    with pytest.raises(TypeError, match="mirror_video_policy"):
+        replace(SessionRig().deps, mirror_video_policy=policy)
+
+
+def test_runtime_config_and_manager_deps_freeze_mirror_policy_identity(tmp_path):
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    config = RuntimeConfig(
+        state_root=tmp_path / "state", runtime_root=tmp_path / "run",
+        mirror_video_policy=policy,
+    )
+    deps = replace(SessionRig().deps, mirror_video_policy=policy)
+    assert config.mirror_video_policy is policy
+    assert deps.mirror_video_policy is policy
+    with pytest.raises(FrozenInstanceError):
+        config.mirror_video_policy = MirrorVideoPolicy()
+    with pytest.raises(FrozenInstanceError):
+        deps.mirror_video_policy = MirrorVideoPolicy()
 
 
 def test_compose_handlers_owns_every_session_route_once() -> None:

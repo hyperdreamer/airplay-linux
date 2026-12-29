@@ -86,6 +86,7 @@ from airplay_linux.domain.resources import (
     Err,
     ErrorCode,
     IntentStage,
+    MirrorVideoPolicy,
     Mode,
     Ok,
     PhysicalMonitorSource,
@@ -141,6 +142,11 @@ class ManagerDeps:
     capabilities: Callable[[], CapabilityReport]
     restart_daemon: Callable[[], Awaitable[Result[DaemonRecord]]]
     credential_recovery: CredentialRecoveryCoordinator | None = None
+    mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy()
+
+    def __post_init__(self) -> None:
+        if type(self.mirror_video_policy) is not MirrorVideoPolicy:
+            raise TypeError("mirror_video_policy must be a MirrorVideoPolicy")
 
 
 @dataclass
