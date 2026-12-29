@@ -13,7 +13,9 @@ from airplay_linux.diagnostics import diagnostic
 from airplay_linux.domain.messages import Retry, RetryCleanup, Stop, TransportEventKind
 from airplay_linux.domain.operations import InstanceId, ProcessIdentity
 from airplay_linux.domain.records import DaemonRecord
-from airplay_linux.domain.resources import DisplayState, Err, ErrorCode, Ok, SessionPhase, TransportState
+from airplay_linux.domain.resources import (
+    DisplayState, Err, ErrorCode, MirrorVideoPolicy, Ok, SessionPhase, TransportState,
+)
 from airplay_linux.testing.adapters import Deferred, FakeDisplay, SequenceIds
 from airplay_linux.testing.builders import context, target
 from airplay_linux.testing.time import FakeClock, FakeScheduler
@@ -156,11 +158,20 @@ async def test_pending_connection_churn_retains_verified_output(churn, outcome):
     gate = Deferred()
 
     class HeldTransport(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             if getattr(self, "returned", False):
-                return await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+                return await super().start_stream(
+                    destination, source, audio, operation, initial_volume=initial_volume,
+                    mirror_video_policy=mirror_video_policy,
+                )
             self.returned = True
-            result = (await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+            result = (await super().start_stream(
+                destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
+            )
                       if outcome == "success" else Err(error=diagnostic(ErrorCode.transport_failed)))
             await gate.wait()
             return result
@@ -212,10 +223,19 @@ async def test_retired_connection_cannot_replace_a_new_connection(outcome):
     gate = Deferred()
 
     class FirstHeld(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             if destination.endpoint_generation != 1:
-                return await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
-            result = (await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+                return await super().start_stream(
+                    destination, source, audio, operation, initial_volume=initial_volume,
+                    mirror_video_policy=mirror_video_policy,
+                )
+            result = (await super().start_stream(
+                destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
+            )
                       if outcome == "success" else Err(error=diagnostic(ErrorCode.transport_failed)))
             await gate.wait()
             return result
@@ -240,8 +260,14 @@ async def test_uncertain_retired_stream_keeps_output_until_exact_cleanup(finish)
     connect = Deferred()
 
     class Held(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
-            result = await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
+            result = await super().start_stream(
+                destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
+            )
             self.acquired = result.value
             await connect.wait()
             return result
@@ -287,8 +313,14 @@ async def test_stop_joins_inflight_retired_stream_cleanup_before_removing_output
     connect, stop = Deferred(), Deferred()
 
     class Held(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
-            result = await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
+            result = await super().start_stream(
+                destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
+            )
             await connect.wait()
             return result
 
@@ -398,8 +430,14 @@ class TransportHarness:
         harness = self
 
         class HeldTransport(DoubleTakeTransport):
-            async def start_stream(self, *args, initial_volume=None):
-                result = await super().start_stream(*args, initial_volume=initial_volume)
+            async def start_stream(
+                self, *args, initial_volume=None,
+                mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+            ):
+                result = await super().start_stream(
+                    *args, initial_volume=initial_volume,
+                    mirror_video_policy=mirror_video_policy,
+                )
                 harness.result = result
                 if harness.gate is not None:
                     await harness.gate.wait()
@@ -481,8 +519,14 @@ async def test_early_ready_must_match_the_eventual_acquired_handle(field):
         def __init__(self):
             super().__init__(ready=False)
 
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
-            result = await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
+            result = await super().start_stream(
+                destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
+            )
             handle = result.value
             changed = "another-stream" if field == "backend_stream_id" else UUID(int=999999)
             wrong = replace(handle, **{field: changed})
@@ -512,8 +556,14 @@ async def test_ready_queued_between_transport_return_and_actor_adoption_is_not_l
         def __init__(self):
             super().__init__(ready=False)
 
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
-            result = await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
+            result = await super().start_stream(
+                destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
+            )
             asyncio.get_running_loop().call_soon(self.emit, TransportEvent(
                 kind=TransportEventKind.ready, receiver_id=destination.receiver_id,
                 stream=result.value, endpoint_fingerprint=destination.endpoint_fingerprint,

@@ -24,7 +24,7 @@ from airplay_linux.domain.messages import (
 from airplay_linux.domain.operations import InstanceId, StreamHandle
 from airplay_linux.domain.records import DaemonRecord
 from airplay_linux.domain.resources import (
-    AudioPolicy, AudioState, DisplayState, Err, ErrorCode, Mode, Ok,
+    AudioPolicy, AudioState, DisplayState, Err, ErrorCode, MirrorVideoPolicy, Mode, Ok,
     ResolutionDecision, ResolutionEvidence, SessionPhase, Size, StartRequest,
     TransportState, TrustState,
 )
@@ -64,8 +64,14 @@ class AcceptanceTransport(FakeTransport):
         self.streams[handle.lease_id] = handle
         return handle
 
-    async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
-        result = await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+    async def start_stream(
+        self, destination, source, audio, operation, *, initial_volume=None,
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+    ):
+        result = await super().start_stream(
+            destination, source, audio, operation, initial_volume=initial_volume,
+            mirror_video_policy=mirror_video_policy,
+        )
         if isinstance(result, Ok) and self.ready:
             self.emit(TransportEvent(
                 kind=TransportEventKind.ready, receiver_id=destination.receiver_id,

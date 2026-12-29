@@ -75,6 +75,7 @@ from airplay_linux.domain.resources import (
     DisplayState,
     Err,
     ErrorCode,
+    MirrorVideoPolicy,
     Mode,
     Ok,
     ResolutionDecision,
@@ -179,8 +180,14 @@ class AcceptanceTransport(FakeTransport):
         self.streams[handle.lease_id] = handle
         return handle
 
-    async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
-        result = await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+    async def start_stream(
+        self, destination, source, audio, operation, *, initial_volume=None,
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+    ):
+        result = await super().start_stream(
+            destination, source, audio, operation, initial_volume=initial_volume,
+            mirror_video_policy=mirror_video_policy,
+        )
         if isinstance(result, Ok) and self.ready:
             self.emit(TransportEvent(
                 kind=TransportEventKind.ready,

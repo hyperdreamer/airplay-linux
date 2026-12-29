@@ -13,8 +13,20 @@ from airplay_linux.domain.messages import (
 from airplay_linux.domain.operations import SensitiveText
 from airplay_linux.domain.records import SessionSnapshot
 from airplay_linux.domain.resources import (
-    AudioPolicy, AudioState, DisplayState, Err, ErrorCode, IntentStage, Mode, Ok, SessionPhase,
-    StartRequest, TransportState, TrustState, VolumeLevel,
+    AudioPolicy,
+    AudioState,
+    DisplayState,
+    Err,
+    ErrorCode,
+    IntentStage,
+    MirrorVideoPolicy,
+    Mode,
+    Ok,
+    SessionPhase,
+    StartRequest,
+    TransportState,
+    TrustState,
+    VolumeLevel,
 )
 from airplay_linux.session.engine import SessionManager
 from airplay_linux.session.reconnect import (
@@ -453,17 +465,22 @@ async def test_stale_reconnect_result_never_revives_or_tears_down_a_new_target(m
     gate = Deferred()
 
     class HeldReconnect(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             if len(self.journal.calls("transport.start_stream")) == 1 and not getattr(self, "held", False):
                 self.held = True
                 result = (await super().start_stream(
                     destination, source, audio, operation, initial_volume=initial_volume,
+                    mirror_video_policy=mirror_video_policy,
                 )
                           if outcome == "success" else Err(error=diagnostic(ErrorCode.transport_failed)))
                 await gate.wait()
                 return result
             return await super().start_stream(
                 destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
             )
 
     rig = recovery_rig(transport=HeldReconnect())
@@ -539,9 +556,13 @@ async def test_pairing_completion_waits_for_original_connection_before_reconnect
     gate = Deferred()
 
     class ConnectingPair(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             result = await super().start_stream(
                 destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
             )
             if not getattr(self, "asked", False):
                 self.asked = True
@@ -664,17 +685,22 @@ async def test_reconnect_completion_rechecks_discovery_even_before_its_notice(ou
     gate = Deferred()
 
     class Held(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             if not getattr(self, "held", False) and len(self.journal.calls("transport.start_stream")) == 1:
                 self.held = True
                 result = (await super().start_stream(
                     destination, source, audio, operation, initial_volume=initial_volume,
+                    mirror_video_policy=mirror_video_policy,
                 )
                           if outcome == "success" else Err(error=diagnostic(ErrorCode.transport_failed)))
                 await gate.wait()
                 return result
             return await super().start_stream(
                 destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
             )
 
     rig = recovery_rig(transport=Held())

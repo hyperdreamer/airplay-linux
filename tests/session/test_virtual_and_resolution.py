@@ -13,8 +13,19 @@ from airplay_linux.domain.messages import (
 from airplay_linux.domain.operations import SensitiveText
 from airplay_linux.domain.records import SavedReceiver
 from airplay_linux.domain.resources import (
-    AudioState, DisplayState, Err, ErrorCode, Mode, Ok, ReceiverCapabilities, SessionPhase,
-    StartRequest, TransportState, TrustState, VolumeLevel,
+    AudioState,
+    DisplayState,
+    Err,
+    ErrorCode,
+    MirrorVideoPolicy,
+    Mode,
+    Ok,
+    ReceiverCapabilities,
+    SessionPhase,
+    StartRequest,
+    TransportState,
+    TrustState,
+    VolumeLevel,
 )
 from airplay_linux.session.engine import Route, SessionManager
 from airplay_linux.session.testing import SessionRig
@@ -625,9 +636,13 @@ async def test_cancel_releases_late_successes_before_reporting_available(stage):
             return result
 
     class HeldTransport(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             result = await super().start_stream(
                 destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
             )
             if stage == "stream":
                 await gate.wait()
@@ -654,9 +669,13 @@ async def test_pairing_while_connecting_keeps_output_and_retries_after_original_
     gate = Deferred()
 
     class ConnectingPair(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             result = await super().start_stream(
                 destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
             )
             if not getattr(self, "asked", False):
                 self.asked = True

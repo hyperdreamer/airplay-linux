@@ -30,6 +30,7 @@ live_hardware" tests/adapter_contracts/test_transport_contract.py``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import signal
@@ -51,10 +52,12 @@ from airplay_linux.backend.control import (
 from airplay_linux.backend.contract import BackendFeatures
 from airplay_linux.domain.messages import TransportEventKind
 from airplay_linux.domain.operations import ProcessIdentity
+from airplay_linux.domain.ports import TransportPort
 from airplay_linux.domain.resources import (
     AudioPolicy,
     Err,
     ErrorCode,
+    MirrorVideoPolicy,
     Ok,
     PhysicalMonitorSource,
 )
@@ -94,6 +97,17 @@ async def test_volume_port_contract_over_explicit_fake():
     assert await transport.close_audio(handle, operation) == Ok(value=None)
     assert isinstance(await transport.set_volume(handle, VolumeLevel(value=30), operation), Err)
     assert ApplicationContractProfile(socket_path="/run/private/test.sock").features.target_volume is False
+
+
+def test_transport_port_has_the_mirror_policy_keyword():
+    signature = inspect.signature(TransportPort.start_stream)
+    assert tuple(signature.parameters) == (
+        "self", "target", "source", "audio_policy", "context",
+        "initial_volume", "mirror_video_policy",
+    )
+    assert signature.parameters["mirror_video_policy"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert signature.parameters["mirror_video_policy"].default == MirrorVideoPolicy()
+    assert signature.return_annotation == "Result[StreamHandle]"
 
 
 PROCESS_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "processes"

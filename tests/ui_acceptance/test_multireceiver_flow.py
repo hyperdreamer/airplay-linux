@@ -52,6 +52,7 @@ from airplay_linux.domain.relay import CredentialRequest, NoReply, RelayStartOpt
 from airplay_linux.domain.resources import (
     Err,
     ErrorCode,
+    MirrorVideoPolicy,
     Mode,
     Ok,
     TransportState,
@@ -396,9 +397,13 @@ class _AssemblyCredentialTransport(AcceptanceTransport):
         self.cleanup_status_sequence: list[StatusReply] = []
         self.cleanup_ack_states: list[str] = []
 
-    async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+    async def start_stream(
+        self, destination, source, audio, operation, *, initial_volume=None,
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+    ):
         result = await super().start_stream(
             destination, source, audio, operation, initial_volume=initial_volume,
+            mirror_video_policy=mirror_video_policy,
         )
         if not isinstance(result, Ok):
             return result

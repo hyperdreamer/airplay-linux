@@ -46,7 +46,7 @@ from airplay_linux.domain.relay import (
     CredentialRequest, NoReply, PendingStartCleanupOwner, RelayStartOptions, Submitted,
 )
 from airplay_linux.domain.resources import (
-    AudioPolicy, AudioState, CaptureSource, Err, ErrorCode, Ok,
+    AudioPolicy, AudioState, CaptureSource, Err, ErrorCode, MirrorVideoPolicy, Ok,
     PhysicalMonitorSource, ReceiverCapabilities, Result, VirtualOutputSource, VolumeLevel,
 )
 from airplay_linux.process.daemon_registry import DaemonNotice, DaemonRegistry
@@ -748,7 +748,9 @@ class DoubleTakeTransport:
 
     async def start_stream(
         self, target: ReceiverTarget, source: CaptureSource | None,
-        audio_policy: AudioPolicy, context: OperationContext, *, initial_volume: VolumeLevel | None = None,
+        audio_policy: AudioPolicy, context: OperationContext, *,
+        initial_volume: VolumeLevel | None = None,
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
     ) -> Result[StreamHandle]:
         if initial_volume is not None and type(initial_volume) is not VolumeLevel:
             return _failure(ErrorCode.invalid_input)
