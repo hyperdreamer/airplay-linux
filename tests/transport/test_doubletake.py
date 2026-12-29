@@ -14,7 +14,9 @@ from airplay_linux.backend.contract import (
     AckReply, BackendSource, BackendStream, CredentialSubmissionReply, DisconnectReply,
     ResolutionFailure, StatusReply, decode_status,
 )
-from airplay_linux.capture.source import SourceRefusal, verify_reported_source
+from airplay_linux.capture.source import (
+    SourceRefusal, SourceVerificationRefusal, verify_reported_source,
+)
 from airplay_linux.display.inventory import KScreenInventory, KScreenReportedSourceVerifier
 from airplay_linux.backend.control import (
     ApplicationContractProfile, BackendNotice, BackendNoticeKind, BackendOperation,
@@ -4052,6 +4054,142 @@ async def test_capped_readiness_and_source_share_one_absolute_deadline(tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["poll", "status", "verifier"])
+async def test_capped_verification_actual_deadline_survives_stationary_clock(tmp_path, blocked):
+    cancelled = asyncio.Event()
+
+    class LateGate(Gate):
+        async def wait(self):
+            try:
+                return await super().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                return await self.result.wait()
+
+    gate = LateGate()
+    source_verifier = _production_source_verifier()
+
+    class WaitingVerifier:
+        async def verify(self, requested, reported):
+            await gate.wait()
+            return await source_verifier.verify(requested, reported)
+
+    h = resolution_harness(
+        tmp_path, source_verifier=WaitingVerifier() if blocked == "verifier" else source_verifier,
+    )
+    ctx = context()
+    incomplete = Ok(value=resolution_status(h.a, "streaming", str(ctx.operation_id)))
+    final = Ok(value=resolution_status(
+        h.a, "streaming", str(ctx.operation_id), video_width=1280, video_height=720,
+        source=BackendSource(type=1, width=1920, height=1080, x=0, y=0),
+    ))
+    h.control.results[BackendOperation.status].extend(
+        incomplete for _ in range(200 if blocked == "poll" else 10)
+    )
+    if blocked != "poll":
+        h.control.results[BackendOperation.status].append(final)
+    original = h.control.request
+
+    async def request(operation, receiver, payload, operation_context, *, dispatch_fence=None):
+        if (
+            blocked == "status" and operation is BackendOperation.status
+            and len(h.control.calls(BackendOperation.status)) == 10
+        ):
+            h.control.gates[(BackendOperation.status, None)] = gate
+        return await original(
+            operation, receiver, payload, operation_context, dispatch_fence=dispatch_fence,
+        )
+
+    h.control.request = request
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    pending = asyncio.create_task(h.start(
+        ctx=ctx, mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    ))
+    try:
+        await _drain_transport()
+        stream = h.transport._streams[ctx.transport_lease_id]
+        assert stream.verification_deadline == 20.0 + SOURCE_TIMEOUT
+        assert not pending.done()
+        if blocked != "poll":
+            await asyncio.wait_for(gate.entered.wait(), timeout=2.0)
+        done, _ = await asyncio.wait(
+            (pending,), timeout=max(0.0, started_at + SOURCE_TIMEOUT + 0.25 - loop.time()),
+        )
+        assert pending in done, "verification exceeded its cumulative actual-await budget"
+        assert_error(pending.result(), ErrorCode.unsupported_mode)
+        assert h.clock.now() == 20.0
+        assert len(h.control.calls(BackendOperation.status)) >= 10
+        if blocked != "poll":
+            assert cancelled.is_set()
+        assert stream.released and h.transport._streams == {}
+        assert stream.source_observation is None and stream.readiness_observation is None
+        disconnects = h.control.calls(BackendOperation.disconnect)
+        assert len(disconnects) == 1
+        assert disconnects[0]["payload"]["attempt_id"] == str(ctx.operation_id)
+        assert disconnects[0]["payload"]["resolution_failure_ack"] is True
+        # A read or verifier can finish after refusing cancellation. Its valid
+        # result cannot publish readiness after the acquisition's own expiry.
+        h.control.results[BackendOperation.status].clear()
+        h.control.results[BackendOperation.status].append(final)
+        gate.release(final if blocked == "status" else None)
+        await _drain_transport()
+        assert not stream.ready and stream.readiness_observation is None
+        assert not any(event.kind is TransportEventKind.ready for event in h.events)
+        assert h.scheduler.pending() == ()
+    finally:
+        if not gate.result.resolved:
+            gate.release(final if blocked == "status" else None)
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        h.scheduler.advance(SOURCE_POLL_INTERVAL)
+        await _drain_transport()
+
+
+@pytest.mark.asyncio
+async def test_capped_readiness_rechecks_actual_expiry_before_publication(tmp_path):
+    h = resolution_harness(tmp_path, source_verifier=_production_source_verifier())
+    ctx = context()
+    h.control.results[BackendOperation.status].append(Ok(value=resolution_status(
+        h.a, "streaming", str(ctx.operation_id), video_width=1280, video_height=720,
+        source=BackendSource(type=1, width=1920, height=1080, x=0, y=0),
+    )))
+    gate = Gate()
+    original = h.transport._claim_streaming_readiness
+
+    async def claim(stream, observation=None):
+        await gate.wait()
+        return await original(stream, observation)
+
+    h.transport._claim_streaming_readiness = claim
+    pending = asyncio.create_task(h.start(
+        ctx=ctx, mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    ))
+    try:
+        await asyncio.wait_for(gate.entered.wait(), timeout=1.0)
+        await asyncio.sleep(SOURCE_TIMEOUT + 0.05)
+        gate.release()
+        result = await asyncio.wait_for(pending, timeout=1.0)
+        assert_error(result, ErrorCode.unsupported_mode)
+        assert h.clock.now() == 20.0
+        assert not any(event.kind is TransportEventKind.ready for event in h.events)
+        disconnects = h.control.calls(BackendOperation.disconnect)
+        assert len(disconnects) == 1
+        assert disconnects[0]["payload"]["attempt_id"] == str(ctx.operation_id)
+        assert disconnects[0]["payload"]["resolution_failure_ack"] is True
+        assert h.transport._streams == {}
+        assert h.scheduler.pending() == ()
+    finally:
+        if not gate.result.resolved:
+            gate.release()
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        await _drain_transport()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocked", ["status", "verifier"])
 @pytest.mark.parametrize("invalidated", [
     "target", "endpoint", "daemon_object", "daemon_instance", "session", "trust",
@@ -4272,14 +4410,18 @@ async def test_auto_profiles_keep_existing_argv_readiness_and_cleanup(tmp_path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["capability", "virtual"])
-async def test_capped_start_refuses_before_allocation_or_io(tmp_path, refusal):
-    h = Harness(tmp_path, target_resolution=refusal != "capability")
-    source = virtual_handle().source if refusal == "virtual" else h.source
+@pytest.mark.parametrize(("refusal", "expected"), [
+    ("capability", ErrorCode.unsupported_operation),
+    ("virtual", ErrorCode.invalid_input),
+    ("virtual_without_capability", ErrorCode.invalid_input),
+])
+async def test_capped_start_refuses_before_allocation_or_io(tmp_path, refusal, expected):
+    h = Harness(tmp_path, target_resolution=refusal == "virtual")
+    source = h.source if refusal == "capability" else virtual_handle().source
     result = await h.start(
         source=source, mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
     )
-    assert_error(result, ErrorCode.unsupported_operation)
+    assert_error(result, expected)
     assert h.transport._streams == {}
     assert h.registry.ensure_calls == 0
     assert h.capture.journal.entries == []
@@ -4439,25 +4581,94 @@ async def test_capped_source_retry_reselects_current_encoded_size(tmp_path, enco
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", [
-    BackendSource(type=2, width=1920, height=1080, x=0, y=0),
-    BackendSource(type=1, width=1920, height=1080, x=None, y=None, has_position=False),
-    BackendSource(type=1, width=1280, height=720, x=0, y=0),
+@pytest.mark.parametrize("cleanup_confirmed", [True, False])
+@pytest.mark.parametrize(("source", "reason"), [
+    (
+        BackendSource(type=2, width=1920, height=1080, x=0, y=0),
+        SourceRefusal.NON_MONITOR_SOURCE,
+    ),
+    (
+        BackendSource(type=1, width=1920, height=1080, x=None, y=None, has_position=False),
+        SourceRefusal.MISSING_POSITION,
+    ),
+    (
+        BackendSource(type=1, width=1280, height=720, x=0, y=0),
+        SourceRefusal.SIZE_MISMATCH,
+    ),
 ])
-async def test_capped_source_refusal_requires_exact_cleanup(tmp_path, source):
+async def test_capped_source_refusal_requires_exact_cleanup(tmp_path, source, reason, cleanup_confirmed):
     h = resolution_harness(tmp_path, source_verifier=_production_source_verifier())
     ctx = context()
     h.control.results[BackendOperation.status].append(Ok(value=resolution_status(
         h.a, "streaming", str(ctx.operation_id), video_width=1280, video_height=720,
         source=source,
     )))
+    if not cleanup_confirmed:
+        h.control.results[BackendOperation.disconnect].append(
+            Err(error=diagnostic(ErrorCode.transport_failed)),
+        )
     result = await h.start(
         ctx=ctx, mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
     )
-    assert_error(result, ErrorCode.unsupported_mode)
+    assert_error(result, ErrorCode.unsupported_source if cleanup_confirmed else ErrorCode.cleanup_timeout)
+    if cleanup_confirmed:
+        assert isinstance(result, SourceVerificationRefusal)
+        assert result.error.detail == reason.value
+        assert result.observation.reason is reason
     assert not any(event.kind is TransportEventKind.ready for event in h.events)
-    assert h.control.calls(BackendOperation.disconnect)[0]["payload"]["attempt_id"] == str(ctx.operation_id)
-    assert h.transport._streams == {}
+    failures = [event for event in h.events if event.kind is TransportEventKind.failed]
+    assert len(failures) == 1 and failures[0].payload.diagnostic == result.error
+    disconnects = h.control.calls(BackendOperation.disconnect)
+    assert len(disconnects) == 1
+    assert disconnects[0]["payload"]["attempt_id"] == str(ctx.operation_id)
+    assert disconnects[0]["payload"]["resolution_failure_ack"] is True
+    assert (ctx.transport_lease_id in h.transport._streams) is not cleanup_confirmed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verification_started", [False, True])
+@pytest.mark.parametrize("cleanup_confirmed", [True, False])
+async def test_capped_protocol_failure_preserves_diagnostic_after_exact_cleanup(
+    tmp_path, verification_started, cleanup_confirmed,
+):
+    h = resolution_harness(tmp_path)
+    ctx = context()
+    malformed = decode_status('{"ok":true}')
+    assert_error(malformed, ErrorCode.dependency_incompatible)
+    if verification_started:
+        h.control.results[BackendOperation.status].append(Ok(value=resolution_status(
+            h.a, "streaming", str(ctx.operation_id),
+        )))
+    h.control.results[BackendOperation.status].extend(
+        malformed for _ in range(STATUS_FAILURE_BUDGET)
+    )
+    if not cleanup_confirmed:
+        h.control.results[BackendOperation.disconnect].append(Ok(value=DisconnectReply(
+            target=h.a.canonical_host, attempt_id=str(UUID(int=999)), outcome="active_stopped",
+        )))
+    pending = asyncio.create_task(h.start(
+        ctx=ctx, mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    ))
+    await _drain_transport()
+    for _ in range(STATUS_FAILURE_BUDGET - 1 + int(verification_started)):
+        assert not pending.done()
+        h.scheduler.advance(SOURCE_POLL_INTERVAL)
+        await _drain_transport()
+    result = await asyncio.wait_for(pending, timeout=1.0)
+    assert_error(
+        result, ErrorCode.dependency_incompatible if cleanup_confirmed else ErrorCode.cleanup_timeout,
+    )
+    if cleanup_confirmed:
+        assert result.error == malformed.error
+    assert len(h.control.calls(BackendOperation.status)) == STATUS_FAILURE_BUDGET + int(verification_started)
+    assert not any(event.kind is TransportEventKind.ready for event in h.events)
+    failures = [event for event in h.events if event.kind is TransportEventKind.failed]
+    assert len(failures) == 1 and failures[0].payload.diagnostic == result.error
+    disconnects = h.control.calls(BackendOperation.disconnect)
+    assert len(disconnects) == 1
+    assert disconnects[0]["payload"]["attempt_id"] == str(ctx.operation_id)
+    assert disconnects[0]["payload"]["resolution_failure_ack"] is True
+    assert (ctx.transport_lease_id in h.transport._streams) is not cleanup_confirmed
 
 
 @pytest.mark.asyncio

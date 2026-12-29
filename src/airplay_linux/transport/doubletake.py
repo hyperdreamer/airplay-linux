@@ -230,6 +230,7 @@ class _Stream:
     attempt_id: str | None = None
     readiness_observation: BackendStream | None = None
     verification_deadline: float | None = None
+    verification_realtime_deadline: float | None = None
     resolution_error: Err | None = None
     daemon: _Daemon | None = None
     handle: StreamHandle | None = None
@@ -792,10 +793,11 @@ class DoubleTakeTransport:
             return _failure(ErrorCode.invalid_input)
         if type(mirror_video_policy) is not MirrorVideoPolicy:
             return _failure(ErrorCode.invalid_input)
-        if mirror_video_policy.max_size is not None and (
-            not self._features.target_resolution or isinstance(source, VirtualOutputSource)
-        ):
-            return _failure(ErrorCode.unsupported_operation)
+        if mirror_video_policy.max_size is not None:
+            if isinstance(source, VirtualOutputSource):
+                return _failure(ErrorCode.invalid_input)
+            if not self._features.target_resolution:
+                return _failure(ErrorCode.unsupported_operation)
         checked = self._current(target, context)
         if isinstance(checked, Err):
             return checked
@@ -1037,6 +1039,14 @@ class DoubleTakeTransport:
             return _failure(ErrorCode.unsupported_mode)
         return Ok(value=None)
 
+    def _readiness_remaining(self, stream: _Stream, deadline: float) -> float:
+        remaining = deadline - self._clock.now()
+        if stream.verification_realtime_deadline is not None:
+            remaining = min(
+                remaining, stream.verification_realtime_deadline - asyncio.get_running_loop().time(),
+            )
+        return remaining
+
     async def _await_readiness_operation(
         self, stream: _Stream, operation: Callable[[], Awaitable],
         deadline: float, code: ErrorCode,
@@ -1045,7 +1055,7 @@ class DoubleTakeTransport:
         checked = self._readiness_current(stream, daemon, context)
         if isinstance(checked, Err):
             return checked
-        remaining = deadline - self._clock.now()
+        remaining = self._readiness_remaining(stream, deadline)
         if remaining <= 0:
             return _failure(code)
         loop = asyncio.get_running_loop()
@@ -1066,7 +1076,7 @@ class DoubleTakeTransport:
             checked = self._readiness_current(stream, daemon, context)
             if isinstance(checked, Err):
                 return checked
-            if expired in done or self._clock.now() >= deadline:
+            if expired in done or self._readiness_remaining(stream, deadline) <= 0:
                 return _failure(code)
             return task.result()
         finally:
@@ -1112,7 +1122,7 @@ class DoubleTakeTransport:
                 deadline = permission if seen else accepted
                 if handshake is not None:
                     deadline = min(deadline, handshake)
-            if now >= deadline:
+            if self._readiness_remaining(stream, deadline) <= 0:
                 return self._resolution_refusal(stream)
             status = await self._await_readiness_operation(
                 stream, lambda: self._read_status(daemon, code=ErrorCode.unsupported_source),
@@ -1121,13 +1131,13 @@ class DoubleTakeTransport:
             checked = self._readiness_current(stream, daemon, context)
             if isinstance(checked, Err):
                 return checked
-            if self._clock.now() >= deadline:
+            if self._readiness_remaining(stream, deadline) <= 0:
                 return self._resolution_refusal(stream)
             selected_row = None
             if isinstance(status, Err):
                 failures += 1
                 if failures >= STATUS_FAILURE_BUDGET:
-                    return self._resolution_refusal(stream)
+                    return status
             else:
                 failures = 0
                 selected = self._select_readiness_row(stream, status.value)
@@ -1144,6 +1154,7 @@ class DoubleTakeTransport:
                 if selected_row.state == "streaming":
                     if stream.verification_deadline is None:
                         stream.verification_deadline = now + SOURCE_TIMEOUT
+                        stream.verification_realtime_deadline = loop.time() + SOURCE_TIMEOUT
                     deadline = stream.verification_deadline
                     size = selected_row.video_size
                     maximum = stream.mirror_video_policy.max_size
@@ -1167,14 +1178,14 @@ class DoubleTakeTransport:
                         checked = self._readiness_current(stream, daemon, context)
                         if isinstance(checked, Err):
                             return checked
-                        if self._clock.now() >= deadline:
+                        if self._readiness_remaining(stream, deadline) <= 0:
                             return self._resolution_refusal(stream)
                         if isinstance(verified, SourceVerificationRefusal) and (
                             verified.observation.reason is SourceRefusal.MISSING_SOURCE
                         ):
                             pass
                         elif isinstance(verified, Err):
-                            return self._resolution_refusal(stream)
+                            return verified
                         else:
                             observation = verified.value
                             if isinstance(observation, SourceObservation):
@@ -1194,7 +1205,7 @@ class DoubleTakeTransport:
 
             poll_at = min(self._clock.now() + SOURCE_POLL_INTERVAL, deadline)
             scheduled = self._scheduler.call_at(poll_at, tick)
-            realtime = loop.call_later(max(0.0, poll_at - self._clock.now()), tick)
+            realtime = loop.call_later(max(0.0, self._readiness_remaining(stream, poll_at)), tick)
             stopped = asyncio.create_task(stream.readiness_stop.wait())
             try:
                 await asyncio.wait((wake, stopped), return_when=asyncio.FIRST_COMPLETED)
@@ -1348,7 +1359,7 @@ class DoubleTakeTransport:
                 or selected_row.attempt_id != stream.attempt_id
                 or selected_row.state != "streaming"
                 or stream.verification_deadline is None
-                or self._clock.now() >= stream.verification_deadline
+                or stream.verification_realtime_deadline is None
                 or selected_row.video_size is None
                 or selected_row.video_size.width > stream.mirror_video_policy.max_size.width
                 or selected_row.video_size.height > stream.mirror_video_policy.max_size.height
@@ -1404,6 +1415,8 @@ class DoubleTakeTransport:
                 stream.handle, source_connector=source_observation.matched_connector,
             )
         if capped:
+            if self._readiness_remaining(stream, stream.verification_deadline) <= 0:
+                return self._resolution_refusal(stream)
             stream.readiness_observation = selected_row
             stream.handle = replace(stream.handle, video_size=selected_row.video_size)
             stream.ready = True
