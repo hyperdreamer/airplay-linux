@@ -593,6 +593,7 @@ class Presenter:
         """Known sizes for this receiver: never a guessed or generic default."""
         snapshot = self._snapshot(receiver_id)
         saved = self._saved.get(receiver_id)
+        # Mirror encoded size is display telemetry, not a Virtual output candidate.
         candidates: list[Size | None] = [
             snapshot.accepted_resolution,
             snapshot.observed_resolution,

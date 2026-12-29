@@ -358,6 +358,19 @@ def _mirroring_state() -> SessionSnapshot:
     )
 
 
+def test_encoded_mirror_size_is_read_only_and_mode_scoped():
+    mirror = replace(
+        _mirroring_state(), mirror_video_size=Size(width=1280, height=720),
+    )
+    pane = project(mirror, inputs())
+    assert pane.mirror_video_size == Size(width=1280, height=720)
+    assert pane.mirror_video_size_readout == "1280 × 720"
+    virtual = replace(mirror, mode=Mode.VIRTUAL)
+    virtual_pane = project(virtual, inputs(selected_mode=Mode.VIRTUAL))
+    assert virtual_pane.mirror_video_size is None
+    assert virtual_pane.mirror_video_size_readout == "Unknown"
+
+
 def _virtual_state() -> SessionSnapshot:
     return idle(
         phase=SessionPhase.VirtualDisplay,

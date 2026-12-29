@@ -208,6 +208,9 @@ class PaneState:
     credential_recovery: CredentialRecoveryView | None = None
     recovery_store_blocked: bool = False
     credential_report: str | None = None
+    # Encoded dimensions are a transient Mirror observation, never a preference.
+    mirror_video_size: Size | None = None
+    mirror_video_size_readout: str = "Unknown"
 
 
 @dataclass(frozen=True)
@@ -445,6 +448,11 @@ def project(snapshot: SessionSnapshot, inputs: ViewInputs) -> PaneState:
     if snapshot.volume_save_failed and report is None and recovery is None:
         notice = "Applied, but could not be saved."
     level = snapshot.effective_volume
+    mirror_size = snapshot.mirror_video_size if snapshot.mode is Mode.MIRROR else None
+    mirror_video_size_readout = (
+        "Unknown" if mirror_size is None
+        else f"{mirror_size.width} × {mirror_size.height}"
+    )
     return PaneState(
         title=_title(snapshot, inputs),
         phase_label=phase_label,
@@ -467,6 +475,8 @@ def project(snapshot: SessionSnapshot, inputs: ViewInputs) -> PaneState:
             if snapshot.mode is Mode.MIRROR and snapshot.physical_source is not None
             else None
         ),
+        mirror_video_size=mirror_size,
+        mirror_video_size_readout=mirror_video_size_readout,
         awaiting_capture=(
             snapshot.mode is Mode.MIRROR
             and snapshot.transport is TransportState.Connecting

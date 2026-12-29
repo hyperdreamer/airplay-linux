@@ -163,6 +163,8 @@ def pane(  # noqa: PLR0913 - explicit projection fields keep each test self-docu
     diagnostic: object | None = None,
     captured_connector: str | None = None,
     awaiting_capture: bool = False,
+    mirror_video_size: Size | None = None,
+    mirror_video_size_readout: str = "Unknown",
 ) -> PaneState:
     return PaneState(
         title=title,
@@ -190,6 +192,8 @@ def pane(  # noqa: PLR0913 - explicit projection fields keep each test self-docu
         diagnostic=diagnostic,  # type: ignore[arg-type]
         captured_connector=captured_connector,
         awaiting_capture=awaiting_capture,
+        mirror_video_size=mirror_video_size,
+        mirror_video_size_readout=mirror_video_size_readout,
     )
 
 
@@ -582,6 +586,43 @@ def test_only_the_visible_modes_editor_is_shown(qtbot) -> None:
     window.render_selected(pane(visible_mode=Mode.VIRTUAL, resolution_enabled=True))
     assert resolution.isVisibleTo(window)
     assert not source.isVisibleTo(window)
+
+
+def test_encoded_mirror_size_label_renders_without_commands(qtbot) -> None:
+    from airplay_linux.ui.window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    label = window.findChild(QLabel, "mirrorVideoSizeLabel")
+    callbacks: list[str] = []
+    window.action_requested.connect(lambda *_args: callbacks.append("action"))
+    window.mode_requested.connect(lambda *_args: callbacks.append("mode"))
+    window.source_selected.connect(lambda *_args: callbacks.append("source"))
+    window.resolution_selected.connect(lambda *_args: callbacks.append("resolution"))
+    window.mute_requested.connect(lambda *_args: callbacks.append("mute"))
+    window.volume_requested.connect(lambda *_args: callbacks.append("volume"))
+
+    window.render_selected(pane(
+        visible_mode=Mode.MIRROR,
+        mirror_video_size=Size(width=1280, height=720),
+        mirror_video_size_readout="1280 × 720",
+    ))
+
+    assert label is not None
+    assert label.objectName() == "mirrorVideoSizeLabel"
+    assert label.accessibleName() == "Encoded Mirror size"
+    assert label.text() == "1280 × 720"
+    assert label.isVisibleTo(window)
+    assert label.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert label.textInteractionFlags() == Qt.TextInteractionFlag.NoTextInteraction
+
+    window.render_selected(pane(visible_mode=Mode.MIRROR))
+    assert label.text() == "Unknown"
+    assert label.isVisibleTo(window)
+
+    window.render_selected(pane(visible_mode=Mode.VIRTUAL))
+    assert not label.isVisibleTo(window)
+    assert callbacks == []
 
 
 def test_mode_segments_stay_exclusive_and_disabled_means_disabled(qtbot) -> None:
