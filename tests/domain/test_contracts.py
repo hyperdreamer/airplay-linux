@@ -189,7 +189,7 @@ def test_volume_contract_defaults_and_port_annotations():
     assert replace(report, volume=True).volume is True
     assert StartRequest(mode=Mode.MIRROR).volume is None
     start = inspect.signature(ports.TransportPort.start_stream)
-    assert tuple(start.parameters) == ("self", "target", "source", "audio_policy", "context", "initial_volume")
+    assert tuple(start.parameters) == ("self", "target", "source", "audio_policy", "context", "initial_volume", "mirror_video_policy")
     initial = start.parameters["initial_volume"]
     assert initial.kind is inspect.Parameter.KEYWORD_ONLY and initial.default is None
     assert initial.annotation == "VolumeLevel | None"
