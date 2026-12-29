@@ -16,6 +16,8 @@ from airplay_linux.backend.contract import (
     BackendFeatures,
     CredentialDispatchFailure,
     DisconnectReply,
+    decode_disconnect,
+    decode_status,
     features_from_help,
 )
 from airplay_linux.backend.control import (
@@ -57,6 +59,8 @@ class _Process:
 
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "backend"
+
+ATTEMPT = "00000000-0000-4000-8000-000000000001"
 
 
 class _ApplicationContractProcess:
@@ -181,6 +185,16 @@ def resolution_profile():
         socket_path="/run/private/control.sock",
         features=features_from_help(sender, ctl, advertised=tokens),
     )
+
+
+@pytest.fixture
+def resolution_control():
+    process = _Process([])
+    base = secure_profile()
+    control = PublishedDoubletakeControl(
+        process, replace(base, features=replace(base.features, target_resolution=True)),
+    )
+    return control, process
 
 
 def control_volume_payload(operation="volume"):
@@ -1512,6 +1526,417 @@ def test_resolution_options_refuse_before_any_io_without_capability():
     assert isinstance(result, Err)
     assert result.error.code is ErrorCode.unsupported_operation
     assert process.calls == []
+
+
+def duplicate_json_member(document, object_path, member):
+    def encode(value, path):
+        if isinstance(value, dict):
+            pairs = [json.dumps(key) + ":" + encode(item, path + (key,))
+                     for key, item in value.items()]
+            if path == object_path:
+                assert member in value
+                pairs.append(json.dumps(member) + ":" + encode(value[member], path + (member,)))
+            return "{" + ",".join(pairs) + "}"
+        if isinstance(value, list):
+            return "[" + ",".join(encode(item, path + (index,))
+                                   for index, item in enumerate(value)) + "]"
+        return json.dumps(value)
+    return encode(document, ()).encode("utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("wire_kind", "object_path", "member"), [
+    ("status", (), "resolution_failures"),
+    ("status", (), "device_ip"),
+    ("status", ("streams", 0), "attempt_id"),
+    ("status", ("streams", 0), "effective_width"),
+    ("status", ("streams", 0), "video_height"),
+    ("status", ("resolution_failures", 0), "attempt_id"),
+    ("disconnect", (), "target"),
+    ("disconnect", (), "attempt_id"),
+    ("disconnect", (), "disconnect_outcome"),
+], ids=["status-failures", "status-device", "stream-attempt", "stream-effective", "stream-video",
+        "failure-attempt", "disconnect-target", "disconnect-attempt", "disconnect-outcome"])
+async def test_resolution_process_response_rejects_duplicate_members(
+    resolution_control, wire_kind, object_path, member,
+):
+    control, process = resolution_control
+    unique = (
+        b'{"ok":true,"state":"streaming","device":"TV",'
+        b'"device_ip":"192.0.2.10","has_audio":false,"audio_muted":false,'
+        b'"owner_token":"owner-token",'
+        b'"instance_uuid":"00000000-0000-0000-0000-000000000009",'
+        b'"socket_path":"/run/user/1000/private.sock","protocol_version":"v1",'
+        b'"streams":[{"device":"TV","device_ip":"192.0.2.10",'
+        b'"state":"streaming","has_audio":false,"audio_muted":false,'
+        b'"attempt_id":"00000000-0000-4000-8000-000000000001",'
+        b'"effective_width":1920,"effective_height":1080,'
+        b'"video_width":1280,"video_height":720}]}'
+    )
+    document = json.loads(unique)
+    document["resolution_failures"] = [{
+        "target": "192.0.2.20", "attempt_id": "foreign-attempt",
+        "code": "resolution_unsupported",
+    }]
+    operation, receiver, payload = BackendOperation.status, None, EmptyPayload()
+    if wire_kind == "disconnect":
+        document = {
+            "ok": True, "state": "idle", "has_audio": False, "audio_muted": False,
+            "target": "192.0.2.10", "attempt_id": ATTEMPT,
+            "disconnect_outcome": "active_stopped",
+        }
+        operation, receiver = BackendOperation.disconnect, target()
+        payload = DisconnectPayload(attempt_id=ATTEMPT, resolution_failure_ack=True)
+
+        async def admitted(operation, receiver, fence):
+            return Ok(value=None)
+
+        control._revalidate_ownership = admitted
+    process.outputs = [output(json.dumps(document))]
+    accepted = await control.request(operation, receiver, payload, context(), dispatch_fence=_open_fence)
+    assert isinstance(accepted, Ok)
+    if wire_kind == "status":
+        assert accepted.value.streams[0].video_size == Size(width=1280, height=720)
+    else:
+        assert accepted.value.outcome == "active_stopped"
+
+    duplicate = duplicate_json_member(document, object_path, member)
+    process.outputs = [output(duplicate)]
+    rejected = await control.request(operation, receiver, payload, context(), dispatch_fence=_open_fence)
+    assert isinstance(rejected, Err)
+    assert rejected.error.code is ErrorCode.dependency_incompatible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "error", "expected"), [
+    ("invalid_input", "invalid_input", ErrorCode.invalid_input),
+    ("invalid_input", "stale_start_options", ErrorCode.invalid_input),
+    ("invalid_input", "attempt_reused", ErrorCode.invalid_input),
+    ("cleanup_timeout", "cleanup_timeout", ErrorCode.cleanup_timeout),
+])
+async def test_resolution_fixed_negative_codes_precede_completion_decode(
+    resolution_control, code, error, expected,
+):
+    control, process = resolution_control
+
+    async def admitted(operation, receiver, fence):
+        return Ok(value=None)
+
+    control._revalidate_ownership = admitted
+    process.outputs = [output(json.dumps({
+        "ok": False, "state": "streaming", "has_audio": False,
+        "audio_muted": False, "target": "192.0.2.10",
+        "attempt_id": ATTEMPT, "code": code, "error": error,
+    }), exit_code=1)]
+    operation = BackendOperation.disconnect
+    payload = DisconnectPayload(attempt_id=ATTEMPT, resolution_failure_ack=True)
+    if error in {"stale_start_options", "attempt_reused"}:
+        operation = BackendOperation.connect
+        payload = ConnectPayload(
+            max_resolution=Size(width=1920, height=1080), attempt_id=ATTEMPT,
+        )
+    result = await control.request(
+        operation, target(), payload, context(), dispatch_fence=_open_fence,
+    )
+    assert isinstance(result, Err)
+    assert result.error.code is expected
+    assert len(process.calls) == 1
+    assert result.error.detail == error
+
+
+@pytest.mark.asyncio
+async def test_resolution_connect_accepts_minimal_invalid_input_negative_envelope(
+    resolution_control,
+):
+    control, process = resolution_control
+
+    async def admitted(operation, receiver, fence):
+        return Ok(value=None)
+
+    control._revalidate_ownership = admitted
+    process.outputs = [output(json.dumps({
+        "ok": False, "state": "idle", "has_audio": False,
+        "audio_muted": False, "code": "invalid_input", "error": "invalid_input",
+    }), exit_code=1)]
+    result = await control.request(
+        BackendOperation.connect, target(),
+        ConnectPayload(max_resolution=Size(width=1920, height=1080), attempt_id=ATTEMPT),
+        context(), dispatch_fence=_open_fence,
+    )
+    assert isinstance(result, Err)
+    assert result.error.code is ErrorCode.invalid_input
+    assert result.error.detail == "invalid_input"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("response", "exit_code"), [
+    ({"ok": False, "code": "invalid_input", "error": "receiver_rejected"}, 1),
+    ({"ok": False, "code": "invalid_input", "error": []}, 1),
+    ({"ok": False, "code": "cleanup_timeout", "error": "invalid_input"}, 1),
+    ({"ok": False, "code": "invalid_input", "error": "invalid_input"}, 0),
+    ({"ok": True, "code": "invalid_input", "error": "invalid_input"}, 0),
+    ({"ok": False, "code": "unknown", "error": "unknown"}, 1),
+    ({"ok": False, "code": "cleanup_timeout", "error": "cleanup_timeout",
+      "target": "192.0.2.99", "attempt_id": ATTEMPT}, 1),
+])
+async def test_resolution_control_rejects_malformed_fixed_negative_envelopes(
+    resolution_control, response, exit_code,
+):
+    control, process = resolution_control
+
+    async def admitted(operation, receiver, fence):
+        return Ok(value=None)
+
+    control._revalidate_ownership = admitted
+    process.outputs = [output(json.dumps(response), exit_code=exit_code)]
+    payload = DisconnectPayload(attempt_id=ATTEMPT, resolution_failure_ack=True)
+    result = await control.request(
+        BackendOperation.disconnect, target(), payload, context(), dispatch_fence=_open_fence,
+    )
+    assert isinstance(result, Err)
+    assert result.error.code is ErrorCode.dependency_incompatible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("outcome", "ok", "expected"), [
+    ("active_stopped", True, "active_stopped"),
+    ("failure_acknowledged", True, "failure_acknowledged"),
+    ("already_retired", True, "already_retired"),
+    ("attempt_mismatch", False, "cleanup_timeout"),
+])
+async def test_attempt_disconnect_decodes_all_exact_completion_outcomes(
+    resolution_control, outcome, ok, expected,
+):
+    control, process = resolution_control
+
+    async def admitted(operation, receiver, fence):
+        return Ok(value=None)
+
+    control._revalidate_ownership = admitted
+    process.outputs = [output(json.dumps({
+        "ok": ok, "state": "streaming", "has_audio": False,
+        "audio_muted": False, "target": "192.0.2.10", "attempt_id": ATTEMPT,
+        "disconnect_outcome": outcome,
+    }), exit_code=0 if ok else 1)]
+    result = await control.request(
+        BackendOperation.disconnect, target(),
+        DisconnectPayload(attempt_id=ATTEMPT, resolution_failure_ack=True),
+        context(), dispatch_fence=_open_fence,
+    )
+    if expected == "cleanup_timeout":
+        assert isinstance(result, Err)
+        assert result.error.code is ErrorCode.cleanup_timeout
+    else:
+        assert isinstance(result, Ok)
+        assert isinstance(result.value, DisconnectReply)
+        assert result.value.outcome == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_attempt", [
+    None, True, 1, 1.5, [], {}, "", "contains space", "-leading", "é", "A" * 129,
+], ids=["null", "bool", "int", "float", "list", "object", "empty", "space",
+        "leading-punctuation", "non-ascii", "overlong"])
+async def test_resolution_process_normalizes_only_malformed_stream_attempts(
+    resolution_control, raw_attempt,
+):
+    control, process = resolution_control
+    row = {
+        "device": "Receiver", "device_ip": "192.0.2.10", "state": "streaming",
+        "has_audio": False, "audio_muted": False,
+        "attempt_id": raw_attempt, "video_width": 4000, "video_height": 2000,
+    }
+    document = {
+        "ok": True, "state": "streaming", "device": "Receiver",
+        "device_ip": "192.0.2.10", "has_audio": False, "audio_muted": False,
+        "owner_token": "owner-token", "instance_uuid": str(UUID(int=9)),
+        "socket_path": "/run/user/1000/private.sock", "protocol_version": "v1",
+        "streams": [row, {**row, "attempt_id": ATTEMPT,
+                          "video_width": 1280, "video_height": 720},
+                    {**row, "attempt_id": "wrong-valid-attempt"}],
+    }
+    process.outputs = [output(json.dumps(document))]
+    mixed = await control.request(
+        BackendOperation.status, None, EmptyPayload(), context(),
+    )
+    assert isinstance(mixed, Ok), mixed
+    assert mixed.value.streams[0].attempt_id is None
+    assert mixed.value.streams[2].attempt_id == "wrong-valid-attempt"
+    eligible = tuple(item for item in mixed.value.streams
+                     if item.target == "192.0.2.10" and item.attempt_id == ATTEMPT)
+    assert eligible == (mixed.value.streams[1],)
+    assert eligible[0].video_size == Size(width=1280, height=720)
+
+    document["streams"] = [row]
+    process.outputs = [output(json.dumps(document))]
+    malformed_only = await control.request(
+        BackendOperation.status, None, EmptyPayload(), context(),
+    )
+    assert isinstance(malformed_only, Ok), malformed_only
+    assert malformed_only.value.streams[0].attempt_id is None
+    assert not any(item.attempt_id == ATTEMPT for item in malformed_only.value.streams)
+
+    document["resolution_failures"] = [{
+        "target": "192.0.2.10", "attempt_id": raw_attempt,
+        "code": "resolution_unsupported",
+    }]
+    process.outputs = [output(json.dumps(document))]
+    invalid_failure = await control.request(
+        BackendOperation.status, None, EmptyPayload(), context(),
+    )
+    assert isinstance(invalid_failure, Err)
+    assert invalid_failure.error.code is ErrorCode.dependency_incompatible
+
+
+@pytest.mark.asyncio
+async def test_attempt_disconnect_requires_exact_completion_envelope(resolution_control):
+    control, process = resolution_control
+
+    async def admitted(operation, receiver, fence):
+        return Ok(value=None)
+
+    control._revalidate_ownership = admitted
+    process.outputs = [output(json.dumps({
+        "ok": True, "state": "streaming", "has_audio": False,
+        "audio_muted": False, "target": "192.0.2.10", "attempt_id": ATTEMPT,
+        "disconnect_outcome": "already_retired",
+    }))]
+    result = await control.request(
+        BackendOperation.disconnect, target(),
+        DisconnectPayload(attempt_id=ATTEMPT, resolution_failure_ack=True),
+        context(), dispatch_fence=_open_fence,
+    )
+    assert isinstance(result, Ok)
+    assert isinstance(result.value, DisconnectReply)
+    assert result.value.outcome == "already_retired"
+
+    process.outputs = [output(json.dumps({
+        "ok": True, "state": "streaming", "has_audio": False,
+        "audio_muted": False, "target": "192.0.2.10", "attempt_id": "other",
+        "disconnect_outcome": "already_retired",
+    }))]
+    mismatched = await control.request(
+        BackendOperation.disconnect, target(),
+        DisconnectPayload(attempt_id=ATTEMPT, resolution_failure_ack=True),
+        context(), dispatch_fence=_open_fence,
+    )
+    assert isinstance(mismatched, Err)
+    assert mismatched.error.code is ErrorCode.dependency_incompatible
+
+
+def test_resolution_trace_fixtures_are_raw_decoder_inputs():
+    status_records = json.loads((FIXTURES / "status-target-resolution-mixed.json").read_text())
+    disconnect_records = json.loads((FIXTURES / "disconnect-target-resolution-replies.json").read_text())
+    assert isinstance(status_records, list) and isinstance(disconnect_records, list)
+    assert {record["trace"] for record in status_records} >= {
+        "status_actual_size", "lost_reply_newer_attempt", "unknown_attempt",
+    }
+    assert {record["trace"] for record in disconnect_records} >= {
+        "lost_reply_newer_attempt", "unknown_attempt",
+    }
+
+
+def _trace_json_records(path):
+    records = json.loads(path.read_text())
+    lines = "\n".join(
+        "TRACE_JSON=" + json.dumps(record, separators=(",", ":"))
+        for record in records
+    )
+    return tuple(
+        json.loads(line.removeprefix("TRACE_JSON="))
+        for line in lines.splitlines()
+        if line.startswith("TRACE_JSON=")
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolution_trace_fixtures_feed_real_python_boundaries(resolution_control):
+    control, process = resolution_control
+    status_records = _trace_json_records(FIXTURES / "status-target-resolution-mixed.json")
+    disconnect_records = _trace_json_records(FIXTURES / "disconnect-target-resolution-replies.json")
+
+    for record in status_records:
+        decoded = decode_status(record["status"])
+        assert isinstance(decoded, StatusReply), record["trace"]
+
+    async def admitted(operation, receiver, fence):
+        return Ok(value=None)
+
+    control._revalidate_ownership = admitted
+    for record in disconnect_records:
+        response = record["response"]
+        direct = decode_disconnect(
+            response,
+            target=response["target"],
+            attempt_id=response["attempt_id"],
+        )
+        assert isinstance(direct, DisconnectReply), record["trace"]
+        process.outputs = [output(json.dumps(response), exit_code=0 if response["ok"] else 1)]
+        result = await control.request(
+            BackendOperation.disconnect, target(),
+            DisconnectPayload(
+                attempt_id=response["attempt_id"], resolution_failure_ack=True,
+            ),
+            context(), dispatch_fence=_open_fence,
+        )
+        if response["disconnect_outcome"] == "attempt_mismatch":
+            assert isinstance(result, Err)
+            assert result.error.code is ErrorCode.cleanup_timeout
+        else:
+            assert isinstance(result, Ok)
+            assert isinstance(result.value, DisconnectReply)
+
+
+@pytest.mark.asyncio
+async def test_resolution_disconnect_timeout_budget_is_nested():
+    class DelayedProcess(_Process):
+        async def run(self, spec, timeout, stdin=None):
+            self.calls.append((spec, timeout, stdin))
+            assert timeout == 5.0
+            if len(self.calls) == 1:
+                await asyncio.sleep(4.05)
+                return output(json.dumps({
+                    "ok": False, "state": "streaming", "has_audio": False,
+                    "audio_muted": False, "target": "192.0.2.10",
+                    "attempt_id": ATTEMPT, "code": "cleanup_timeout",
+                    "error": "cleanup_timeout",
+                }), exit_code=1)
+            return output(json.dumps({
+                "ok": True, "state": "idle", "has_audio": False,
+                "audio_muted": False, "target": "192.0.2.10", "attempt_id": ATTEMPT,
+                "disconnect_outcome": "already_retired",
+            }))
+
+    process = DelayedProcess([])
+    base = secure_profile()
+    control = PublishedDoubletakeControl(
+        process, replace(base, features=replace(base.features, target_resolution=True)),
+        timeout=5.0,
+    )
+
+    async def admitted(operation, receiver, fence):
+        return Ok(value=None)
+
+    control._revalidate_ownership = admitted
+    payload = DisconnectPayload(attempt_id=ATTEMPT, resolution_failure_ack=True)
+    started = asyncio.get_running_loop().time()
+    first = await control.request(
+        BackendOperation.disconnect, target(), payload, context(), dispatch_fence=_open_fence,
+    )
+    elapsed = asyncio.get_running_loop().time() - started
+    assert isinstance(first, Err)
+    assert first.error.code is ErrorCode.cleanup_timeout
+    assert first.error.detail == "cleanup_timeout"
+    assert "disconnect_outcome" not in repr(first)
+    assert 4.0 <= elapsed < 5.0
+    assert process.calls[-1][0].argv[-3:-1] == ("--attempt-id", ATTEMPT)
+
+    second = await control.request(
+        BackendOperation.disconnect, target(), payload, context(), dispatch_fence=_open_fence,
+    )
+    assert isinstance(second, Ok)
+    assert isinstance(second.value, DisconnectReply)
+    assert second.value.attempt_id == ATTEMPT
 
 
 def test_target_resolution_survives_composition_capability_derivation():

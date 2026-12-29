@@ -12,11 +12,14 @@ from types import SimpleNamespace
 
 import pytest
 
+import airplay_linux.backend.contract as backend_contract
+
 from airplay_linux.backend.contract import (
     BackendFeatures,
     BackendSource,
     BackendStream,
     DevicesReply,
+    DisconnectReply,
     StatusReply,
     _decode_source,
     decode_devices,
@@ -25,7 +28,7 @@ from airplay_linux.backend.contract import (
     probe_backend,
 )
 from airplay_linux.domain.ports import CommandOutput, CommandSpec
-from airplay_linux.domain.resources import Err, ErrorCode, Ok
+from airplay_linux.domain.resources import Err, ErrorCode, Ok, Size
 from .target_resolution_fixture import load_target_resolution_help
 
 
@@ -1445,3 +1448,147 @@ def test_target_resolution_feature_rejects_nonboolean_gate():
     sender, ctl, tokens = load_target_resolution_help()
     with pytest.raises(TypeError, match="backend capability target_resolution must be a boolean"):
         replace(features_from_help(sender, ctl, advertised=tokens), target_resolution=1)
+
+
+def _resolution_status_document() -> dict:
+    return json.loads((FIXTURES / "status-target-resolution-streaming.json").read_text())
+
+
+def test_status_video_dimensions_decode_as_independent_optional_pairs():
+    document = _resolution_status_document()
+    decoded = decode_status(document)
+
+    assert isinstance(decoded, StatusReply), decoded
+    assert decoded.streams[0].effective_size == Size(width=1000, height=562)
+    assert decoded.streams[0].video_size == Size(width=996, height=560)
+
+    for field, invalid in (
+        ("effective_width", 1001),
+        ("effective_height", "562"),
+        ("video_width", 995),
+        ("video_height", None),
+    ):
+        malformed = _resolution_status_document()
+        malformed["streams"][0][field] = invalid
+        decoded = decode_status(malformed)
+        assert isinstance(decoded, StatusReply), decoded
+        stream = decoded.streams[0]
+        if field.startswith("effective_"):
+            assert stream.effective_size is None
+            assert stream.video_size == Size(width=996, height=560)
+        else:
+            assert stream.effective_size == Size(width=1000, height=562)
+            assert stream.video_size is None
+
+    source_only = _resolution_status_document()
+    source_only["streams"][0].pop("video_width")
+    source_only["streams"][0].pop("video_height")
+    source_only["streams"][0]["source"] = {
+        "type": 1, "width": 1920, "height": 1080,
+        "x": 0, "y": 0, "has_position": True,
+    }
+    decoded = decode_status(source_only)
+    assert isinstance(decoded, StatusReply), decoded
+    assert decoded.streams[0].video_size is None
+
+
+def test_status_attempt_and_resolution_failures_are_typed():
+    document = _resolution_status_document()
+    document["resolution_failures"] = [{
+        "target": "192.0.2.20",
+        "attempt_id": "foreign-attempt",
+        "code": "resolution_unsupported",
+    }]
+
+    document["streams"][0].pop("attempt_id")
+    decoded = decode_status(document)
+    assert isinstance(decoded, StatusReply), decoded
+    assert decoded.streams[0].attempt_id is None
+    assert decoded.resolution_failures[0].attempt_id == "foreign-attempt"
+
+    for malformed in (
+        None, True, 1, 1.5, [], {}, "", "contains space", "-leading", "é", "A" * 129,
+    ):
+        candidate = _resolution_status_document()
+        candidate["streams"][0]["attempt_id"] = malformed
+        decoded = decode_status(candidate)
+        assert isinstance(decoded, StatusReply), decoded
+        assert decoded.streams[0].attempt_id is None
+
+    valid_wrong = _resolution_status_document()
+    valid_wrong["streams"][0]["attempt_id"] = "wrong-valid-attempt"
+    decoded = decode_status(valid_wrong)
+    assert isinstance(decoded, StatusReply), decoded
+    assert decoded.streams[0].attempt_id == "wrong-valid-attempt"
+
+    for malformed in (None, True, 1, "contains space", "-leading", "é", "A" * 129):
+        candidate = _resolution_status_document()
+        candidate["resolution_failures"] = [{
+            "target": "192.0.2.10", "attempt_id": malformed,
+            "code": "resolution_unsupported",
+        }]
+        rejected = decode_status(candidate)
+        assert isinstance(rejected, Err)
+        assert rejected.error.code is ErrorCode.dependency_incompatible
+
+    duplicate = _resolution_status_document()
+    duplicate["resolution_failures"] = [
+        {"target": "192.0.2.10", "attempt_id": "A", "code": "resolution_unsupported"},
+        {"target": "192.0.2.10", "attempt_id": "A", "code": "resolution_unsupported"},
+    ]
+    rejected = decode_status(duplicate)
+    assert isinstance(rejected, Err)
+    assert rejected.error.code is ErrorCode.dependency_incompatible
+
+
+def test_resolution_status_preserves_legacy_aggregate_projection():
+    document = _resolution_status_document()
+    document["streams"].append({
+        "device": "Other TV", "device_ip": "192.0.2.20", "state": "streaming",
+        "has_audio": True, "audio_muted": True, "attempt_id": "foreign-attempt",
+        "effective_width": 1280, "effective_height": 720,
+        "video_width": 1280, "video_height": 720,
+    })
+    document["resolution_failures"] = [{
+        "target": "192.0.2.30", "attempt_id": "failed-attempt",
+        "code": "resolution_unsupported",
+    }]
+
+    decoded = decode_status(document)
+
+    assert isinstance(decoded, StatusReply), decoded
+    assert decoded.state == "streaming"
+    assert decoded.device == "TV"
+    assert decoded.target == "192.0.2.10"
+    assert decoded.has_audio is False
+    assert decoded.audio_muted is False
+    assert decoded.streams[1].attempt_id == "foreign-attempt"
+    assert decoded.resolution_failures[0].target == "192.0.2.30"
+
+
+def test_attempt_disconnect_decoder_rejects_timeout_without_outcome():
+    value = {
+        "ok": True, "state": "streaming", "has_audio": False,
+        "audio_muted": False, "target": "192.0.2.10",
+        "attempt_id": "00000000-0000-4000-8000-000000000001",
+        "disconnect_outcome": "already_retired",
+    }
+    decoded = backend_contract.decode_disconnect(
+        value, target="192.0.2.10",
+        attempt_id="00000000-0000-4000-8000-000000000001",
+    )
+    assert isinstance(decoded, DisconnectReply), decoded
+    assert decoded.outcome == "already_retired"
+
+    rejected = backend_contract.decode_disconnect(
+        {
+            "ok": False, "state": "streaming", "has_audio": False,
+            "audio_muted": False, "target": "192.0.2.10",
+            "attempt_id": "00000000-0000-4000-8000-000000000001",
+            "code": "cleanup_timeout", "error": "cleanup_timeout",
+        },
+        target="192.0.2.10",
+        attempt_id="00000000-0000-4000-8000-000000000001",
+    )
+    assert isinstance(rejected, Err)
+    assert rejected.error.code is ErrorCode.dependency_incompatible

@@ -1,0 +1,26 @@
+[
+  {
+    "trace": "lost_reply_newer_attempt",
+    "response": {
+      "ok": true,
+      "state": "streaming",
+      "has_audio": false,
+      "audio_muted": false,
+      "target": "192.0.2.10",
+      "attempt_id": "00000000-0000-4000-8000-000000000001",
+      "disconnect_outcome": "already_retired"
+    }
+  },
+  {
+    "trace": "unknown_attempt",
+    "response": {
+      "ok": false,
+      "state": "streaming",
+      "has_audio": false,
+      "audio_muted": false,
+      "target": "192.0.2.10",
+      "attempt_id": "00000000-0000-4000-8000-000000000099",
+      "disconnect_outcome": "attempt_mismatch"
+    }
+  }
+]

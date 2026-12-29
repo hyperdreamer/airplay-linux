@@ -7,7 +7,7 @@ import json
 import os
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, runtime_checkable
 from uuid import UUID
@@ -24,7 +24,9 @@ from airplay_linux.backend.contract import (
     DisconnectReply,
     StatusReply,
     decode_devices,
+    decode_disconnect,
     decode_status,
+    reject_duplicates,
 )
 from airplay_linux.diagnostics import diagnostic
 from airplay_linux.domain.identity import ReceiverTarget
@@ -1067,6 +1069,12 @@ class PublishedDoubletakeControl:
             return _credential_uncertain("malformed_reply")
         if not isinstance(response, dict) or type(response.get("ok")) is not bool:
             return _credential_uncertain("malformed_reply")
+        fixed_negative = _fixed_negative_diagnostic(
+            response, output.exit_code, BackendOperation.submit_pairing,
+            target, payload, credential=True,
+        )
+        if fixed_negative is _FIXED_NEGATIVE_MALFORMED:
+            return _credential_uncertain("malformed_reply")
         reply_at = self._now()
         accepted = response["ok"]
         try:
@@ -1086,6 +1094,14 @@ class PublishedDoubletakeControl:
             )
         if accepted:
             return CredentialSubmissionReply(reply_at=reply_at, accepted=True)
+        if isinstance(fixed_negative, Diagnostic):
+            return CredentialDispatchFailure(
+                error=fixed_negative,
+                dispatch_state="acknowledged",
+                refusal="rejected",
+                reply_at=reply_at,
+                reply_accepted=False,
+            )
         return CredentialDispatchFailure(
             error=_diag(ErrorCode.receiver_rejected),
             dispatch_state="acknowledged",
@@ -1195,8 +1211,8 @@ class PublishedDoubletakeControl:
     def _response_object(output: CommandOutput) -> object:
         try:
             raw = output.stdout.decode("utf-8")
-            return json.loads(raw)
-        except (AttributeError, UnicodeDecodeError, json.JSONDecodeError):
+            return json.loads(raw, object_pairs_hook=reject_duplicates)
+        except (AttributeError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             return None
 
     @staticmethod
@@ -1374,6 +1390,29 @@ class PublishedDoubletakeControl:
                 if output.exit_code != 0
                 else ErrorCode.dependency_incompatible
             )
+        fixed_negative = _fixed_negative_diagnostic(
+            response, output.exit_code, op, target, payload,
+        )
+        if fixed_negative is _FIXED_NEGATIVE_MALFORMED:
+            return _err(ErrorCode.dependency_incompatible)
+        if isinstance(fixed_negative, Diagnostic):
+            return Err(error=fixed_negative)
+        if (
+            op is BackendOperation.disconnect
+            and isinstance(payload, DisconnectPayload)
+            and payload.attempt_id is not None
+            and ("disconnect_outcome" in response or "outcome" in response)
+        ):
+            expected_exit = 0 if response["ok"] else 1
+            if output.exit_code != expected_exit:
+                return _err(ErrorCode.dependency_incompatible)
+            parsed = _parse_disconnect_ack(response, target, payload)
+            if isinstance(parsed, Err):
+                return parsed
+            if parsed.outcome == "attempt_mismatch":
+                return _err(ErrorCode.cleanup_timeout)
+            self._emit(BackendNotice(kind=BackendNoticeKind.stream, target=parsed.target))
+            return Ok(value=parsed)
         if response["ok"] is False:
             # The published CLI uses exit 1 for this valid rejection envelope.
             # Keep rejection fixed and operation-specific; never copy its free
@@ -1432,6 +1471,8 @@ class PublishedDoubletakeControl:
             parsed = _parse_ack(response, op, target)
         if isinstance(parsed, Err):
             return parsed
+        if isinstance(parsed, DisconnectReply) and parsed.outcome == "attempt_mismatch":
+            return _err(ErrorCode.cleanup_timeout)
         self._emit(BackendNotice(kind=BackendNoticeKind.stream, target=parsed.target))
         return Ok(value=parsed)
 
@@ -1676,16 +1717,79 @@ def _rejection_code(operation: BackendOperation) -> ErrorCode:
     return ErrorCode.receiver_rejected
 
 
+_FIXED_NEGATIVE_MALFORMED = object()
+_FIXED_INVALID_INPUT_ERRORS = frozenset({
+    "invalid_input", "stale_start_options", "attempt_reused",
+})
+
+
+def _fixed_negative_diagnostic(
+    value: dict[str, object], exit_code: int, operation: BackendOperation,
+    target: ReceiverTarget | None, payload: BackendPayload, *, credential: bool = False,
+) -> Diagnostic | object | None:
+    code = value.get("code")
+    error = value.get("error")
+    if "code" not in value:
+        if type(error) is str and (
+            error in _FIXED_INVALID_INPUT_ERRORS or error == "cleanup_timeout"
+        ):
+            return _FIXED_NEGATIVE_MALFORMED
+        return None
+    if (
+        type(code) is not str or type(error) is not str
+        or value.get("ok") is not False or exit_code != 1
+        or "disconnect_outcome" in value or "outcome" in value
+    ):
+        return _FIXED_NEGATIVE_MALFORMED
+
+    expected_attempt = getattr(payload, "attempt_id", None)
+    identity_fields = {name for name in ("target", "attempt_id") if name in value}
+    if identity_fields:
+        if identity_fields != {"target", "attempt_id"}:
+            return _FIXED_NEGATIVE_MALFORMED
+        expected_target = target.canonical_host if target is not None else None
+        if type(value["target"]) is not str or value["target"] != expected_target:
+            return _FIXED_NEGATIVE_MALFORMED
+        if (
+            type(value["attempt_id"]) is not str
+            or expected_attempt is None
+            or value["attempt_id"] != expected_attempt
+        ):
+            return _FIXED_NEGATIVE_MALFORMED
+
+    if code == "invalid_input":
+        if operation not in {
+            BackendOperation.connect, BackendOperation.disconnect,
+            BackendOperation.submit_pairing,
+        }:
+            return _FIXED_NEGATIVE_MALFORMED
+        if error not in _FIXED_INVALID_INPUT_ERRORS:
+            return _FIXED_NEGATIVE_MALFORMED
+        return replace(_diag(ErrorCode.invalid_input), detail=error)
+
+    if code != "cleanup_timeout" or error != "cleanup_timeout":
+        return _FIXED_NEGATIVE_MALFORMED
+    if "disconnect_outcome" in value:
+        return _FIXED_NEGATIVE_MALFORMED
+    if credential:
+        return replace(_diag(ErrorCode.cleanup_timeout), detail=error)
+    if operation is not BackendOperation.disconnect or not isinstance(payload, DisconnectPayload):
+        return _FIXED_NEGATIVE_MALFORMED
+    if target is None or payload.attempt_id is None or identity_fields != {"target", "attempt_id"}:
+        return _FIXED_NEGATIVE_MALFORMED
+    return replace(_diag(ErrorCode.cleanup_timeout), detail=error)
+
+
 def _parse_disconnect_ack(
     value: object,
     target: ReceiverTarget | None,
     payload: BackendPayload,
 ) -> AckReply | DisconnectReply | Err:
-    if type(value) is not dict or type(value.get("ok")) is not bool:
-        return _err(ErrorCode.dependency_incompatible)
-    if value["ok"] is not True:
-        return _err(ErrorCode.receiver_rejected)
     if not isinstance(payload, DisconnectPayload) or payload.attempt_id is None:
+        if type(value) is not dict or type(value.get("ok")) is not bool:
+            return _err(ErrorCode.dependency_incompatible)
+        if value["ok"] is not True:
+            return _err(ErrorCode.receiver_rejected)
         state = value.get("state")
         if state is not None and (type(state) is not str or not state):
             return _err(ErrorCode.dependency_incompatible)
@@ -1694,21 +1798,19 @@ def _parse_disconnect_ack(
             state=state,
             target=target.canonical_host if target is not None else None,
         )
-    if not {"target", "attempt_id", "outcome"} <= set(value):
+    if target is None or type(value) is not dict:
         return _err(ErrorCode.dependency_incompatible)
-    response_target = value["target"]
-    attempt_id = value["attempt_id"]
-    outcome = value["outcome"]
-    if target is None or type(response_target) is not str or response_target != target.canonical_host:
-        return _err(ErrorCode.dependency_incompatible)
-    if type(attempt_id) is not str or attempt_id != payload.attempt_id:
-        return _err(ErrorCode.dependency_incompatible)
-    try:
-        return DisconnectReply(
-            target=response_target, attempt_id=attempt_id, outcome=outcome,
+    typed = value
+    if "disconnect_outcome" not in typed and "outcome" in typed:
+        typed = {
+            key: item for key, item in typed.items() if key != "outcome"
+        }
+        typed["disconnect_outcome"] = value["outcome"]
+    if "disconnect_outcome" in typed:
+        return decode_disconnect(
+            typed, target=target.canonical_host, attempt_id=payload.attempt_id,
         )
-    except (TypeError, ValueError):
-        return _err(ErrorCode.dependency_incompatible)
+    return _err(ErrorCode.dependency_incompatible)
 
 
 def _parse_ack(

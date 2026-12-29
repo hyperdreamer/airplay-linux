@@ -24,6 +24,7 @@ from airplay_linux.domain.resources import (
     Ok,
     Result,
     NoReplyReason,
+    Size,
 )
 
 
@@ -36,6 +37,9 @@ _KNOWN_STATES: Final[frozenset[str]] = frozenset(
 )
 _CREDENTIAL_KINDS: Final[frozenset[str]] = frozenset({"pin", "password"})
 _VOLUME_STATES: Final[frozenset[str]] = frozenset({"unrequested", "pending", "applied", "refused"})
+_ATTEMPT_ID_RE: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", flags=re.ASCII,
+)
 
 # Exact published control surface of doubletake 0.5.0, transcribed from the
 # pinned source at e18f85d07f74a3b9d49f448762d28f3f7feb3938:
@@ -189,6 +193,16 @@ class BackendFeatures:
         return getattr(self, capability) is True
 
 
+def _is_valid_attempt_id(value: object) -> bool:
+    return type(value) is str and _ATTEMPT_ID_RE.fullmatch(value) is not None
+
+
+def _decode_stream_attempt_id(value: object) -> str | None:
+    if _is_valid_attempt_id(value):
+        return value
+    return None
+
+
 @dataclass(frozen=True, kw_only=True)
 class CredentialProofVerdict:
     """Transient, sanitized outcome of the three independent credential legs."""
@@ -253,6 +267,9 @@ class BackendStream:
     has_audio: bool
     audio_muted: bool
     source: BackendSource | None = None
+    attempt_id: str | None = None
+    effective_size: Size | None = None
+    video_size: Size | None = None
     credential_kind: str | None = None
     volume: int | None = None
     volume_state: str | None = None
@@ -277,6 +294,12 @@ class BackendStream:
             raise ValueError("unknown credential kind")
         if self.source is not None and not isinstance(self.source, BackendSource):
             raise TypeError("source must be a BackendSource or None")
+        if self.attempt_id is not None and type(self.attempt_id) is not str:
+            raise TypeError("stream attempt_id must be a string or None")
+        for name in ("effective_size", "video_size"):
+            value = getattr(self, name)
+            if value is not None and type(value) is not Size:
+                raise TypeError(f"stream {name} must be a Size or None")
         if self.volume is not None:
             if type(self.volume) is not int:
                 raise TypeError("stream volume must be an integer or None")
@@ -297,6 +320,23 @@ class BackendStream:
         return self.target
 
 
+@dataclass(frozen=True, kw_only=True)
+class ResolutionFailure:
+    """A typed resolution refusal tied to one exact target and attempt."""
+
+    target: str
+    attempt_id: str
+    code: Literal["resolution_unsupported"]
+
+    def __post_init__(self) -> None:
+        if type(self.target) is not str or not self.target:
+            raise TypeError("resolution failure target must be a non-empty string")
+        if not _is_valid_attempt_id(self.attempt_id):
+            raise ValueError("resolution failure attempt_id has invalid format")
+        if self.code != "resolution_unsupported":
+            raise ValueError("unknown resolution failure code")
+
+
 @dataclass(frozen=True, kw_only=True, repr=False)
 class StatusReply:
     """A typed status snapshot; raw backend errors are intentionally absent."""
@@ -309,6 +349,7 @@ class StatusReply:
     needs_credential: bool
     credential_kind: str | None
     streams: tuple[BackendStream, ...]
+    resolution_failures: tuple[ResolutionFailure, ...] = ()
     error: None = None
     owner_token: str | None = field(default=None, repr=False)
     instance_uuid: InstanceId | None = field(default=None, repr=False)
@@ -336,6 +377,10 @@ class StatusReply:
             isinstance(stream, BackendStream) for stream in self.streams
         ):
             raise TypeError("streams must be a tuple of BackendStream")
+        if type(self.resolution_failures) is not tuple or not all(
+            isinstance(failure, ResolutionFailure) for failure in self.resolution_failures
+        ):
+            raise TypeError("resolution_failures must be a tuple of ResolutionFailure")
 
     def __repr__(self) -> str:
         return (
@@ -481,6 +526,15 @@ class CredentialDispatchFailure(Err):
             raise ValueError("uncertain credential failure requires a reason")
 
 
+def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON member")
+        result[key] = value
+    return result
+
+
 def _exact_dict(value: object) -> dict[str, Any] | None:
     if type(value) is dict:
         return value
@@ -490,13 +544,15 @@ def _exact_dict(value: object) -> dict[str, Any] | None:
 def _json_value(value: object) -> object | None:
     if type(value) is bytes or type(value) is bytearray:
         try:
-            return json.loads(bytes(value).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            return json.loads(
+                bytes(value).decode("utf-8"), object_pairs_hook=reject_duplicates,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             return None
     if type(value) is str:
         try:
-            return json.loads(value)
-        except json.JSONDecodeError:
+            return json.loads(value, object_pairs_hook=reject_duplicates)
+        except (json.JSONDecodeError, ValueError):
             return None
     if type(value) is dict:
         return value
@@ -575,6 +631,22 @@ def _decode_source(value: object) -> BackendSource | Err:
         return _incompatible()
 
 
+def _decode_size_pair(
+    data: dict[str, Any], width_name: str, height_name: str,
+) -> Size | None:
+    if width_name not in data and height_name not in data:
+        return None
+    width = data.get(width_name)
+    height = data.get(height_name)
+    if (
+        type(width) is not int or type(height) is not int
+        or not 2 <= width <= 16384 or not 2 <= height <= 16384
+        or width % 2 or height % 2
+    ):
+        return None
+    return Size(width=width, height=height)
+
+
 def _decode_stream(value: object) -> BackendStream | None:
     data = _exact_dict(value)
     if data is None:
@@ -597,6 +669,9 @@ def _decode_stream(value: object) -> BackendStream | None:
         if isinstance(decoded_source, Err):
             return None
         source = decoded_source
+    attempt_id = _decode_stream_attempt_id(data.get("attempt_id"))
+    effective_size = _decode_size_pair(data, "effective_width", "effective_height")
+    video_size = _decode_size_pair(data, "video_width", "video_height")
     if (
         device is None
         or target is None
@@ -632,6 +707,9 @@ def _decode_stream(value: object) -> BackendStream | None:
             has_audio=has_audio,
             audio_muted=audio_muted,
             source=source,
+            attempt_id=attempt_id,
+            effective_size=effective_size,
+            video_size=video_size,
             credential_kind=credential,
             volume=volume,
             volume_state=volume_state,
@@ -672,6 +750,40 @@ def _metadata(data: dict[str, Any]) -> tuple[bool, dict[str, object]]:
     return True, result
 
 
+def _decode_resolution_failures(data: dict[str, Any]) -> tuple[ResolutionFailure, ...] | None:
+    if "resolution_failures" not in data:
+        return ()
+    raw_failures = data["resolution_failures"]
+    if type(raw_failures) is not list:
+        return None
+    failures: list[ResolutionFailure] = []
+    seen: set[tuple[str, str, str]] = set()
+    for raw_failure in raw_failures:
+        item = _exact_dict(raw_failure)
+        if item is None or set(item) != {"target", "attempt_id", "code"}:
+            return None
+        target = item.get("target")
+        attempt_id = item.get("attempt_id")
+        code = item.get("code")
+        if type(target) is not str or not target:
+            return None
+        if not _is_valid_attempt_id(attempt_id):
+            return None
+        if code != "resolution_unsupported":
+            return None
+        key = (target, attempt_id, code)
+        if key in seen:
+            return None
+        seen.add(key)
+        try:
+            failures.append(ResolutionFailure(
+                target=target, attempt_id=attempt_id, code=code,
+            ))
+        except (TypeError, ValueError):
+            return None
+    return tuple(failures)
+
+
 def decode_status(value: object) -> StatusReply | Err:
     """Decode the published status shape, rejecting old or ambiguous shapes."""
     parsed = _json_value(value)
@@ -702,6 +814,10 @@ def decode_status(value: object) -> StatusReply | Err:
         # aggregate fields above are still required, which rejects pre-v0.5
         # status objects that cannot describe audio or credential state.
         streams = []
+
+    resolution_failures = _decode_resolution_failures(data)
+    if resolution_failures is None:
+        return _incompatible()
 
     needs = _optional_bool(data, "needs_credential", False)
     legacy_pin = _optional_bool(data, "needs_pin", False)
@@ -797,11 +913,56 @@ def decode_status(value: object) -> StatusReply | Err:
             needs_credential=needs,
             credential_kind=credential,
             streams=tuple(streams),
+            resolution_failures=resolution_failures,
             owner_token=metadata["owner_token"],
             instance_uuid=metadata["instance_uuid"],
             socket_path=metadata["socket_path"],
             protocol_version=metadata["protocol_version"],
             daemon=metadata["daemon"],
+        )
+    except (TypeError, ValueError):
+        return _incompatible()
+
+
+def decode_disconnect(
+    value: object, *, target: str, attempt_id: str,
+) -> DisconnectReply | Err:
+    """Decode one exact attempt-correlated disconnect response."""
+    parsed = _json_value(value)
+    data = _exact_dict(parsed)
+    if (
+        data is None
+        or type(target) is not str or not target
+        or not _is_valid_attempt_id(attempt_id)
+        or _required_bool(data, "ok") is None
+        or "target" not in data
+        or "attempt_id" not in data
+        or "disconnect_outcome" not in data
+        or "outcome" in data
+        or "code" in data
+        or "error" in data
+    ):
+        return _incompatible()
+    response_target = data["target"]
+    response_attempt = data["attempt_id"]
+    outcome = data["disconnect_outcome"]
+    if (
+        type(response_target) is not str
+        or response_target != target
+        or not _is_valid_attempt_id(response_attempt)
+        or response_attempt != attempt_id
+        or type(outcome) is not str
+        or outcome not in {
+            "active_stopped", "failure_acknowledged", "already_retired", "attempt_mismatch",
+        }
+    ):
+        return _incompatible()
+    ok = data["ok"]
+    if (outcome == "attempt_mismatch") == ok:
+        return _incompatible()
+    try:
+        return DisconnectReply(
+            target=response_target, attempt_id=response_attempt, outcome=outcome,
         )
     except (TypeError, ValueError):
         return _incompatible()
@@ -1259,8 +1420,10 @@ __all__ = [
     "DevicesReply",
     "DisconnectOutcome",
     "DisconnectReply",
+    "ResolutionFailure",
     "StatusReply",
     "decode_devices",
+    "decode_disconnect",
     "decode_status",
     "features_from_help",
     "probe_backend",

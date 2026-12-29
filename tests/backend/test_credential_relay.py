@@ -32,6 +32,7 @@ from airplay_linux.backend.control import (
     PublishedDoubletakeProfile,
     OwnershipProof,
 )
+from airplay_linux.diagnostics import diagnostic
 from airplay_linux.domain.operations import ProcessIdentity, SensitiveText
 from airplay_linux.domain.ports import CommandOutput, CommandSpec, CredentialProcessUncertain
 from airplay_linux.domain.resources import AudioPolicy, Diagnostic, Err, ErrorCode, Ok, Size, VolumeLevel
@@ -61,6 +62,16 @@ _PIN_ROW = "  pin <PIN-or-password>               Submit pairing credentials for
 _TRANSACTION_FLAGS = (
     "target_bound_pairing", "provisional_commit", "cancel_pairing", "revoke_pairing",
 )
+ATTEMPT = "00000000-0000-4000-8000-000000000001"
+
+
+@pytest.fixture
+def resolution_profile():
+    sender, ctl, tokens = load_target_resolution_help()
+    return PublishedDoubletakeProfile(
+        socket_path="/run/private/control.sock",
+        features=features_from_help(sender, ctl, advertised=tokens),
+    )
 
 
 @pytest.fixture
@@ -907,3 +918,93 @@ def test_resolution_credential_refusal_keeps_dispatch_classification(relay_help_
     assert result.dispatch_state == "no_spawn"
     assert result.error.code is ErrorCode.unsupported_operation
     assert process.credential_calls == []
+
+
+@pytest.mark.parametrize(("code", "error", "expected_code"), [
+    ("invalid_input", "invalid_input", ErrorCode.invalid_input),
+    ("invalid_input", "stale_start_options", ErrorCode.invalid_input),
+    ("invalid_input", "attempt_reused", ErrorCode.invalid_input),
+    ("cleanup_timeout", "cleanup_timeout", ErrorCode.cleanup_timeout),
+])
+def test_resolution_credential_runner_decodes_fixed_negative_codes(
+    resolution_profile, code, error, expected_code,
+):
+    process = _CredentialRecordingProcess(CommandOutput(
+        exit_code=1,
+        stdout=json.dumps({
+            "ok": False, "state": "idle", "has_audio": False,
+            "audio_muted": False, "code": code, "error": error,
+        }).encode(),
+        stderr=b"",
+    ))
+    control = PublishedDoubletakeControl(
+        process, resolution_profile, record=object(), authority=_RelayAuthority(),
+    )
+    result = asyncio.run(control.submit_credential(
+        target(),
+        CredentialPayload(
+            value=SensitiveText("credential-fixed-negative-canary"),
+            max_resolution=Size(width=1920, height=1080),
+            attempt_id=ATTEMPT,
+        ),
+        SimpleNamespace(), dispatch_fence=lambda: Ok(value=None),
+    ))
+    assert isinstance(result, CredentialDispatchFailure)
+    assert result.dispatch_state == "acknowledged"
+    assert result.error.code is expected_code
+    assert result.error.detail == error
+    assert result.reply_at is not None and result.reply_accepted is False
+    assert len(process.credential_calls) == 1
+
+
+@pytest.mark.parametrize("stdout", [
+    b'{"ok":false,"code":"invalid_input","error":"stale_start_options",'
+    b'"error":"attempt_reused"}',
+    b'{"ok":true,"code":"invalid_input","error":"invalid_input"}',
+    b'{"ok":false,"code":"invalid_input","error":"receiver_rejected"}',
+    b'{"ok":false,"code":"invalid_input","error":[]}',
+    b'{"ok":false,"code":"cleanup_timeout","error":"invalid_input"}',
+])
+def test_resolution_credential_runner_rejects_malformed_or_contradictory_fixed_negatives(
+    resolution_profile, stdout,
+):
+    process = _CredentialRecordingProcess(CommandOutput(
+        exit_code=1, stdout=stdout, stderr=b"",
+    ))
+    control = PublishedDoubletakeControl(
+        process, resolution_profile, record=object(), authority=_RelayAuthority(),
+    )
+    result = asyncio.run(control.submit_credential(
+        target(), CredentialPayload(
+            value=SensitiveText("credential-malformed-negative-canary"),
+            max_resolution=Size(width=1920, height=1080), attempt_id=ATTEMPT,
+        ), SimpleNamespace(), dispatch_fence=lambda: Ok(value=None),
+    ))
+    assert isinstance(result, CredentialDispatchFailure)
+    assert result.dispatch_state == "uncertain"
+    assert result.reason == "malformed_reply"
+
+
+def test_resolution_credential_runner_preserves_post_reply_authority_failure(
+    resolution_profile,
+):
+    authority = _RelayAuthority()
+    authority.confirmation = Err(error=diagnostic(ErrorCode.ownership_mismatch))
+    process = _CredentialRecordingProcess(CommandOutput(
+        exit_code=1,
+        stdout=b'{"ok":false,"code":"invalid_input","error":"stale_start_options"}',
+        stderr=b"",
+    ))
+    control = PublishedDoubletakeControl(
+        process, resolution_profile, record=object(), authority=authority,
+    )
+    result = asyncio.run(control.submit_credential(
+        target(), CredentialPayload(
+            value=SensitiveText("credential-authority-canary"),
+            max_resolution=Size(width=1920, height=1080), attempt_id=ATTEMPT,
+        ), SimpleNamespace(), dispatch_fence=lambda: Ok(value=None),
+    ))
+    assert isinstance(result, CredentialDispatchFailure)
+    assert result.dispatch_state == "acknowledged"
+    assert result.error.code is ErrorCode.ownership_mismatch
+    assert result.reply_at is not None and result.reply_accepted is False

@@ -1,0 +1,83 @@
+[
+  {
+    "trace": "status_actual_size",
+    "status": {
+      "ok": true,
+      "state": "streaming",
+      "device": "TV",
+      "device_ip": "192.0.2.10",
+      "has_audio": false,
+      "audio_muted": false,
+      "streams": [
+        {
+          "device": "TV",
+          "device_ip": "192.0.2.10",
+          "state": "streaming",
+          "has_audio": false,
+          "audio_muted": false,
+          "attempt_id": "00000000-0000-4000-8000-000000000001",
+          "effective_width": 1000,
+          "effective_height": 562,
+          "video_width": 996,
+          "video_height": 560,
+          "source": {
+            "type": 1,
+            "width": 1920,
+            "height": 1080,
+            "x": 0,
+            "y": 0,
+            "has_position": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "trace": "lost_reply_newer_attempt",
+    "status": {
+      "ok": true,
+      "state": "streaming",
+      "device": "TV",
+      "device_ip": "192.0.2.10",
+      "has_audio": false,
+      "audio_muted": false,
+      "streams": [
+        {
+          "device": "TV",
+          "device_ip": "192.0.2.10",
+          "state": "streaming",
+          "has_audio": false,
+          "audio_muted": false,
+          "attempt_id": "00000000-0000-4000-8000-000000000002",
+          "effective_width": 1280,
+          "effective_height": 720,
+          "video_width": 1280,
+          "video_height": 720
+        }
+      ]
+    }
+  },
+  {
+    "trace": "unknown_attempt",
+    "status": {
+      "ok": true,
+      "state": "streaming",
+      "device": "TV",
+      "device_ip": "192.0.2.10",
+      "has_audio": false,
+      "audio_muted": false,
+      "streams": [
+        {
+          "device": "TV",
+          "device_ip": "192.0.2.10",
+          "state": "streaming",
+          "has_audio": false,
+          "audio_muted": false,
+          "attempt_id": "unknown-attempt",
+          "video_width": 1280,
+          "video_height": 720
+        }
+      ]
+    }
+  }
+]
