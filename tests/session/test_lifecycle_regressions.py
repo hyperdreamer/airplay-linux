@@ -2035,6 +2035,71 @@ async def test_capped_credential_ready_rejects_wrong_target_owner(tmp_path):
     await settle_resources(h.rig)
 
 
+@pytest.mark.asyncio
+async def test_capped_credential_ready_rejects_same_target_wrong_attempt_observation(tmp_path):
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    manager = h.rig.manager
+    initial = manager.snapshot(h.destination.receiver_id)
+    attempt_id = str(initial.operation_id)
+    wrong_attempt_id = str(UUID(int=999))
+    h.control.set_status(status_for_streaming(
+        h.destination, attempt_id=attempt_id, video_width=1280, video_height=720,
+    ))
+
+    observer_gate = Deferred()
+    observer_started = asyncio.Event()
+    wrong_attempt_status = status_for_streaming(
+        h.destination, attempt_id=wrong_attempt_id, video_width=1280, video_height=720,
+    )
+
+    async def read_wrong_attempt_status(destination, context):
+        assert destination.canonical_host == h.destination.canonical_host
+        observer_started.set()
+        await observer_gate.wait()
+        return Ok(value=wrong_attempt_status)
+
+    h.rig.transport.read_credential_status = read_wrong_attempt_status
+    reports = []
+    manager.subscribe(lambda state: reports.append(
+        state.credential_prompt.report if state.credential_prompt is not None else None
+    ))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=initial.receiver_id,
+        challenge_id=initial.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("same-target-wrong-attempt"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    assert observer_started.is_set()
+
+    await advance_credential_observation(h.rig)
+    ready_state = manager.snapshot(initial.receiver_id)
+    assert ready_state.stream is not None
+    assert ready_state.stream.start_operation_id == initial.operation_id
+    ready_context = manager.context(initial.receiver_id)
+    ready_handle = ready_context._mirror_ready_by_lease[ready_state.transport_lease_id]
+    assert ready_handle == ready_state.stream
+    assert h.rig.transport._streams[ready_state.transport_lease_id].attempt_id == attempt_id
+    assert h.coordinator.markers[0].state == "watching"
+    assert wrong_attempt_status.streams[0].target == h.destination.canonical_host
+    assert wrong_attempt_status.streams[0].attempt_id == wrong_attempt_id
+    assert wrong_attempt_id != attempt_id
+
+    observer_gate.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    current = manager.snapshot(initial.receiver_id)
+    assert current.credential_prompt.report != "connected"
+    assert "connected" not in reports
+    assert h.coordinator.markers[0].state == "retired"
+    assert current.stream == ready_handle
+    assert ready_context._mirror_ready_by_lease[current.transport_lease_id] == ready_handle
+
+    await manager.dispatch(Stop(receiver_id=initial.receiver_id))
+    await settle_resources(h.rig)
+
+
 async def assert_capped_ready_owner_fenced(tmp_path, component):
     from airplay_linux.domain.messages import EmptyPayload
     h = await real_credential_rig(
