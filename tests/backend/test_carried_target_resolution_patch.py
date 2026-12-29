@@ -22,6 +22,50 @@ def one_trace(name: str) -> dict[str, object]:
     return matches[0]
 
 
+def test_materialized_setup_keeps_production_selection(tmp_path) -> None:
+    from tests.backend.carried_target_resolution_proof import (
+        _resolution_postimages,
+        extract_go_declaration,
+        materialize_carried_resolution_proof,
+    )
+
+    repository = PATCHES.parents[1]
+    proof = materialize_carried_resolution_proof(tmp_path / "proof", source_root=repository)
+    sources = _resolution_postimages(source_root=repository)
+    setup = extract_go_declaration(
+        sources["internal/airplay/mirror.go"], "func (c *AirPlayClient) setupMirrorSession(",
+    )
+    materialized = "\n".join(path.read_text() for path in (proof / "internal/airplay").glob("*.go"))
+    assert setup in materialized, "production_setup_selection_missing"
+    assert materialized.count("fitted, err := FitVideoSize(candidate, cfg.MaxResolution)") == 1
+
+
+def test_resolution_materializer_uses_explicit_persistent_source(tmp_path) -> None:
+    import importlib.util
+    import shutil
+
+    repository = PATCHES.parents[1]
+    copied_root = tmp_path / "deleted-import-root"
+    copied_root.mkdir()
+    helper = copied_root / "proof_helper.py"
+    shutil.copy2(repository / "tests/backend/carried_target_resolution_proof.py", helper)
+    spec = importlib.util.spec_from_file_location("deleted_resolution_helper", helper)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    shutil.rmtree(copied_root)
+
+    first = module.materialize_carried_resolution_proof(tmp_path / "proof", source_root=repository)
+    setup_path = first / "internal/airplay/mirror.go"
+    pristine = setup_path.read_bytes()
+    setup_path.write_text("caller mutation")
+    second = module.materialize_carried_resolution_proof(first, source_root=repository)
+    assert second == first
+    assert setup_path.read_bytes() == pristine
+    assert (second / "source-root.txt").read_text().strip() == str(repository.resolve())
+    assert_legacy_patch_hashes()
+
+
 def test_target_resolution_patch_executes_carried_contract() -> None:
     assert_legacy_patch_hashes()
     patch = PATCHES / "0005-target-resolution.patch"
@@ -55,25 +99,37 @@ def test_target_resolution_patch_executes_carried_contract() -> None:
 def test_refresh_preserves_cap_trace() -> None:
     trace = one_trace("refresh_preserves_cap")
     assert trace["attempt_id"] == trace["expected_attempt_id"]
-    assert trace["effective_width"] <= trace["maximum_width"]
+    assert trace["maximum_width"] == 1920 and trace["maximum_height"] == 1080
+    assert trace["effective_width"] == 1920 and trace["effective_height"] == 1080
+    assert trace["codec"] == "h264" and trace["raw_candidate_width"] == 3840
+    assert trace["setup_calls"] == 1 and trace["refreshes"] == 1
 
 
 def test_fallback_preserves_cap_trace() -> None:
     trace = one_trace("fallback_preserves_cap")
     assert trace["attempt_id"] == trace["expected_attempt_id"]
-    assert trace["effective_width"] <= trace["maximum_width"]
+    assert trace["maximum_width"] == 1920 and trace["maximum_height"] == 1080
+    assert trace["effective_width"] == 1920 and trace["effective_height"] == 1080
+    assert trace["codec"] == "h264" and trace["raw_candidate_width"] == 3840
+    assert trace["setup_calls"] == 1 and trace["refreshes"] == 1
 
 
 def test_digest_preserves_cap_trace() -> None:
     trace = one_trace("digest_preserves_cap")
     assert trace["attempt_id"] == trace["expected_attempt_id"]
-    assert trace["digest_effective_width"] <= trace["maximum_width"]
+    assert trace["maximum_width"] == 1920 and trace["maximum_height"] == 1080
+    assert trace["digest_effective_width"] == 1920 and trace["digest_effective_height"] == 1080
+    assert trace["codec"] == "h264" and trace["raw_candidate_width"] == 32768
+    assert trace["setup_calls"] == 2 and trace["refreshes"] == 2
 
 
 def test_changed_fitted_key_refuses_old_group_trace() -> None:
     trace = one_trace("changed_fitted_key")
     assert trace["old_group_id"] != trace["new_group_id"]
     assert trace["unaffected_member_group_id"] == trace["old_group_id"]
+    assert trace["attempt_id"] == "00000000-0000-4000-8000-000000000001"
+    assert trace["codec"] == "h264"
+    assert (trace["effective_width"], trace["effective_height"]) == (1280, 720)
 
 
 def test_lost_reply_newer_attempt_trace() -> None:
@@ -87,6 +143,35 @@ def test_unknown_attempt_mismatch_trace() -> None:
     trace = one_trace("unknown_attempt")
     assert trace["disconnect_outcome"] == "attempt_mismatch"
     assert trace["newer_resources_unchanged"] is True
+
+
+def test_resolution_decode_failure_envelope_trace() -> None:
+    assert one_trace("invalid_input_envelope")["trace"] == "invalid_input_envelope"
+
+
+def test_legacy_disconnect_completion_trace() -> None:
+    assert one_trace("legacy_completion")["trace"] == "legacy_completion"
+
+
+def test_setup_failure_joins_cleanup_trace() -> None:
+    assert one_trace("setup_failure_joined")["trace"] == "setup_failure_joined"
+
+
+def test_encoded_resolution_failure_trace() -> None:
+    assert one_trace("encoded_resolution_failure")["trace"] == "encoded_resolution_failure"
+
+
+def test_setup_effective_size_trace() -> None:
+    trace = one_trace("setup_effective_size")
+    assert (trace["effective_width"], trace["effective_height"]) == (1000, 562)
+
+
+def test_h264_encoded_size_trace() -> None:
+    assert one_trace("h264_actual_size")["trace"] == "h264_actual_size"
+
+
+def test_hevc_encoded_size_trace() -> None:
+    assert one_trace("hevc_actual_size")["trace"] == "hevc_actual_size"
 
 
 def test_status_actual_size_trace() -> None:
