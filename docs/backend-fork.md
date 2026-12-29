@@ -135,7 +135,7 @@ patch identities are:
 0002  0927e2d24abf63f413441a3a291c545288eb09e7b3dca102d3f328bb4b764dc7
 0003  482e7ec85940b35381686730ae248b491065bfc66d28ec449b62717e0d803567
 0004  d5d3359c93fcaf408e7495053de029194c47c193b5e1bf1a33d2466eafaae5c5
-0005  b1b64ffd75cbc8d752841b5788b567f32c99b70857bf538ed29c7ed202c93912
+0005  b7ce89a82aebc2b808c33f65a68cafff913d37e0d91ae9ec4fe22bd8aa9c5a5a
 ```
 
 The full advertisement is `capabilities-v1`, `status-source`, `status-source-complete`,
@@ -151,20 +151,32 @@ refresh/fallback/Digest propagation, actual-size status publication, typed disco
 wrong-attempt isolation, lost replies with a newer attempt, and cleanup timeout retry. This is
 producer proof and does not build or install a helper pair.
 
-The recorded evidence has separate status categories:
+`tests/backend/test_carried_source_patch.py::test_carried_help_and_advertisement_enable_capped_connect`
+builds the carried ctl main and the sender's exact flag-registration, parse and capability-output
+branch against the offline proof boundaries. It executes their help and advertisement, feeds those
+outputs to `features_from_help`, requires `target_resolution=True`, and checks the canonical capped
+connect argv. Default credential/socket paths use the existing test boundaries. Every help row and
+advertised token comes from the carried Go code.
+
+A fresh five-patch application to the measured base also built both full native executables offline
+with Go 1.27.3, `CGO_ENABLED=1`, GStreamer 1.28.9, the local module cache, `GOPROXY=off`,
+`GOSUMDB=off`, `GOTOOLCHAIN=local`, `GOWORK=off` and empty `GOFLAGS`. Each ordered patch passed
+`git apply --check --whitespace=error-all` before application. Actual sender help, five-token output
+and ctl help yielded `target_resolution=True`. The generated capped argv executed successfully
+against a test-owned Unix socket and serialized the exact target, maximum and Start ID. Build and
+recognition evidence is retained in `/tmp/ap-t13-fix-evidence`.
+
+```text
+doubletake      65224f496a840c2db220324dcbcf70394eb631ab9365914b133b6c78ac287103
+doubletake-ctl  2ff4d5c8b0242adb58421915047b7bac10032b9bba0f62bb067cd8eec25cb697
+```
 
 | Evidence category | Recorded status |
 | --- | --- |
-| Offline producer proof | Patch 0005 declaration and Go trace proof; no live backend |
-| Prepared pair | The dated pair below was built from 0001–0004 and a superseded 0004 revision |
+| Offline producer proof | Patch 0005 Go traces and executable help-to-capability regression passed |
+| Prepared pair | Five-patch native pair built with executable help, advertisement and private-socket argv verification at `/tmp/ap-t13-fix-evidence/green` |
 | Installed pair | The dated `/home/bin` pair below contains four tokens and patches 0001–0004 |
-| Live observation | No target-resolution capability or receiver result has been observed |
-
-There is a ctl-help gap in the carried fifth patch. Its parser accepts the new flags, while its
-`usage()` output remains the 0004 volume table. The application requires the exact third table
-above to enable `target_resolution`, so the currently recorded patch content does not produce a
-help surface that proves that capability. The offline trace proof does not establish help-table
-recognition or an installed five-token pair.
+| Live observation | Target-resolution receiver acceptance remains unobserved |
 
 The Python status decoder consumes the six lowercase source fields above and requires
 `has_position` to be the boolean `true`. It also decodes attempt identity, terminal resolution

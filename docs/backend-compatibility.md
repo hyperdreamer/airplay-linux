@@ -75,7 +75,8 @@ The target-resolution ctl table is:
   unmute [target]                     Unmute mirrored audio (all streams, or only the given IP)
 ```
 
-Recognition checks the complete argument-signature table, exact summaries and the closed token
+Recognition checks the complete argument-signature table and each table's existing summary and
+scope requirements. The third table also requires exact summaries and a closed advertisement token
 set. Each of `volume` and `audio` must independently affirm **"only the given IP"** without a
 negation. Each target-scoped `disconnect`, `mute` and `unmute` row keeps its existing scope check.
 A scope statement on another row cannot prove an operation.
@@ -95,17 +96,21 @@ target-resolution
 | Exact legacy table, source sender plus `capabilities-v1` and `status-source` | `doubletake-0.5+source`, source reporting enabled, `target_volume=false`, `target_resolution=false` |
 | Exact volume table, either accepted sender, `capabilities-v1`, `status-source`, `target-volume` | Sender-derived profile, `target_volume=true`, `target_resolution=false` |
 | Exact resolution table, either accepted sender, the volume requirements and `target-resolution` | Sender-derived profile, `target_volume=true`, `target_resolution=true` |
-| Extra or unknown tokens; partial, malformed, negated or borrowed rows; a target-resolution token with an older table | `doubletake-unknown`, new gates false, refuse the whole backend |
+| Exact resolution table with its required schema/source/volume tokens and no `target-resolution` | Auto and credential relay recognized, `target_volume=true`, `credential_relay=true`, `target_resolution=false` |
+| Coherent historical legacy/source/volume evidence above, with additional unrelated tokens or `target-resolution` | Existing auto and credential-relay recognition, sender-derived profile and historical volume result, `target_resolution=false` |
+| Exact resolution table with an unknown extra token or missing a required schema/source/volume token | `doubletake-unknown`, public feature booleans false, whole-surface refusal |
+| Legacy table advertising `target-volume`, volume table missing required schema/source/volume tokens, or source sender missing schema/source tokens | Existing incoherent-pair refusal, `doubletake-unknown`, public feature booleans false |
+| Partial or malformed command table, third-table signature/summary mutation, negated or borrowed required scope, or unknown sender surface | `doubletake-unknown`, public feature booleans false, whole-surface refusal |
 
 `status-source-complete` independently enables complete source reporting. It is optional for
 recognizing `target_resolution`, while Mirror admission still requires complete source evidence.
 `target_resolution` is its own public capability. It grants no ownership, keyring, physical-source,
 credential-transaction or trust authority. A helper/ctl mismatch cannot establish a profile.
 
-The carried 0005 parser accepts the resolution flags, while its current ctl `usage()` output still
-matches the 0004 volume table. Exact help recognition therefore cannot enable `target_resolution`
-from that patch's present output, even when its sender prints the fifth token. The offline producer
-traces establish parser and daemon behavior, and do not establish a matching help surface.
+The carried 0005 ctl `usage()` emits the third table above. The executable carried-source
+regression builds the ctl main, executes its help and the sender's carried help/advertisement path,
+and passes those outputs through `features_from_help` before constructing capped argv.
+The full five-patch native build also verifies this help-to-capability handoff.
 
 ## Typed operations and receipts
 

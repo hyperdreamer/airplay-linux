@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,7 +22,7 @@ EXPECTED_PATCHES = {
     "0002-status-report-selected-source.patch": "0927e2d24abf63f413441a3a291c545288eb09e7b3dca102d3f328bb4b764dc7",
     "0003-capability-tokens.patch": "482e7ec85940b35381686730ae248b491065bfc66d28ec449b62717e0d803567",
     "0004-target-volume.patch": "d5d3359c93fcaf408e7495053de029194c47c193b5e1bf1a33d2466eafaae5c5",
-    "0005-target-resolution.patch": "b1b64ffd75cbc8d752841b5788b567f32c99b70857bf538ed29c7ed202c93912",
+    "0005-target-resolution.patch": "b7ce89a82aebc2b808c33f65a68cafff913d37e0d91ae9ec4fe22bd8aa9c5a5a",
 }
 LEGACY_PATCH_NAMES = (
     "0001-capture-report-selected-source.patch",
@@ -84,6 +85,88 @@ def test_target_resolution_patch_executes_carried_contract() -> None:
         "changed_fitted_key", "status_actual_size", "disconnect_outcomes", "cleanup_timeout_retry",
     }
     assert_patch_hashes()
+
+
+def test_carried_help_and_advertisement_enable_capped_connect(tmp_path) -> None:
+    """Stale ctl usage rows must fail the executable producer/consumer handoff."""
+    from airplay_linux.backend.contract import features_from_help
+    from airplay_linux.backend.control import (
+        BackendOperation, ConnectPayload, PublishedDoubletakeProfile,
+    )
+    from airplay_linux.domain.resources import Ok, Size
+    from airplay_linux.testing.builders import target
+    from tests.backend.carried_target_resolution_proof import (
+        _resolution_postimages, materialize_carried_resolution_proof,
+    )
+
+    go = shutil.which("go")
+    if go is None:
+        pytest.fail(
+            "Go toolchain is required for the executable carried-help producer proof. "
+            "Install Go and ensure `go` is on PATH, then rerun this test.",
+            pytrace=False,
+        )
+    repository = PATCHES.parents[1]
+    proof = materialize_carried_resolution_proof(tmp_path / "proof", source_root=repository)
+    sources = _resolution_postimages(source_root=repository)
+    # Execute the sender's exact flag registrations, Parse and advertisement branch.
+    # The excluded continuation constructs real receiver/daemon resources.
+    sender_main = sources["cmd/doubletake/main.go"].split("func main() {", 1)[1]
+    sender_main = sender_main.split("\n\tif err := airplay.ValidateHWAccel(", 1)[0]
+    bindings = re.findall(r"^\t(\w+) := flag\.", sender_main, flags=re.MULTILINE)
+    assert "showCapabilities" in bindings
+    sender_directory = proof / "cmd/doubletake"
+    sender_directory.mkdir()
+    (sender_directory / "main.go").write_text(
+        'package main\nimport ("flag"; "fmt"; "doubletake/internal/airplay"; '
+        '"doubletake/internal/daemon")\nfunc main() {' + sender_main + "\n"
+        + "\n".join(f"\t_ = {name}" for name in bindings)
+        + '\n\tpanic("help proof requires --help or -capabilities")\n}\n'
+    )
+    # Only these default-path lookups cross the sender help boundary.
+    (proof / "internal/airplay/help_boundary.go").write_text(
+        'package airplay\nfunc DefaultCredentialsPath() string { return "/tmp/help-proof-creds" }\n'
+    )
+    environment = {
+        **os.environ, "CGO_ENABLED": "0", "GOPROXY": "off", "GOSUMDB": "off",
+        "GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": "",
+    }
+    for name in ("doubletake", "doubletake-ctl"):
+        built = subprocess.run(
+            [go, "build", "-o", str(proof / name), f"./cmd/{name}"],
+            cwd=proof, env=environment, capture_output=True, text=True, timeout=120,
+        )
+        assert built.returncode == 0, built.stdout + built.stderr
+    sender = subprocess.run(
+        [str(proof / "doubletake"), "--help"], env=environment,
+        capture_output=True, text=True, timeout=5,
+    )
+    advertised = subprocess.run(
+        [str(proof / "doubletake"), "-capabilities"], env=environment,
+        capture_output=True, text=True, timeout=5,
+    )
+    ctl = subprocess.run(
+        [str(proof / "doubletake-ctl"), "--help"], env=environment,
+        capture_output=True, text=True, timeout=5,
+    )
+    assert sender.returncode == 0 and sender.stdout == ""
+    assert advertised.returncode == 0 and advertised.stderr == ""
+    assert ctl.returncode == 2 and ctl.stdout == ""
+    features = features_from_help(
+        sender.stderr, ctl.stderr, advertised=frozenset(advertised.stdout.splitlines()),
+    )
+    assert features.target_resolution is True, features
+    assert features.target_volume is True and features.credential_relay is True
+    profile = PublishedDoubletakeProfile(socket_path="/tmp/help-proof.sock", features=features)
+    command = profile.try_argv(
+        BackendOperation.connect, target(),
+        ConnectPayload(max_resolution=Size(width=1920, height=1080), attempt_id="START_ID"),
+    )
+    assert isinstance(command, Ok), command
+    assert command.value.argv == (
+        "doubletake-ctl", "-socket", "/tmp/help-proof.sock", "connect", "192.0.2.10",
+        "--max-resolution", "1920x1080", "--attempt-id", "START_ID",
+    )
 
 
 def test_complete_token_requires_complete_producer(tmp_path) -> None:
