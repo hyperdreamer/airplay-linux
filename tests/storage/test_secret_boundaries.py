@@ -37,6 +37,7 @@ from airplay_linux.domain.operations import (
     OwnerId,
     ProcessIdentity,
     SensitiveText,
+    StreamHandle,
 )
 from airplay_linux.domain.records import (
     DaemonRecord,
@@ -48,11 +49,15 @@ from airplay_linux.domain.records import (
 from airplay_linux.domain.relay import CredentialRequest, CredentialPromptState, RelayStartOptions
 from airplay_linux.domain.resources import (
     ErrorCode,
+    Ok,
     PhysicalMonitorSource,
     ResolutionDecision,
     ResolutionEvidence,
     Size,
+    StartRequest,
 )
+from airplay_linux.session.persistence import SessionPersistence
+from airplay_linux.session.testing import SessionRig
 from airplay_linux.storage import (
     CREDENTIAL_REFERENCE_CONFLICT,
     AtomicFiles,
@@ -69,6 +74,7 @@ from airplay_linux.storage import (
     encode_receiver,
     encode_session,
 )
+from airplay_linux.storage import codecs
 from airplay_linux.testing.builders import target
 
 PIN_CANARY: Final[str] = "canary-pin-8496"
@@ -189,6 +195,70 @@ def daemon_record() -> DaemonRecord:
 
 # --------------------------------------------------------------------------- record shapes
 
+
+def test_safe_snapshot_clears_mirror_size_before_codec(monkeypatch):
+    from airplay_linux.session import persistence as persistence_module
+
+    captured = []
+    original_encode = persistence_module.encode_session
+
+    def recording_encode(state):
+        captured.append(state)
+        return original_encode(state)
+
+    monkeypatch.setattr(persistence_module, "encode_session", recording_encode)
+    state = replace(source_snapshot(), mirror_video_size=Size(width=1280, height=720))
+    persistence_module._safe_snapshot(state)
+    assert captured[0].mirror_video_size is None
+
+
+async def test_safe_snapshot_excludes_mirror_policy_and_size_for_custom_store():
+    class RecordingSessionStore:
+        def __init__(self):
+            self.states = []
+
+        async def save(self, state):
+            self.states.append(state)
+            return Ok(value=None)
+
+    rig = SessionRig()
+    store = RecordingSessionStore()
+    persistence = SessionPersistence(rig.manager, store)
+    destination = target()
+    handle = StreamHandle(
+        receiver_id=destination.receiver_id,
+        endpoint_generation=destination.endpoint_generation,
+        endpoint_fingerprint=destination.endpoint_fingerprint,
+        backend_stream_id="transient-stream",
+        daemon_instance_uuid=InstanceId(UUID(int=81)),
+        lease_id=LeaseId(UUID(int=82)),
+        start_operation_id=OperationId(UUID(int=83)),
+        video_size=Size(width=1280, height=720),
+    )
+    state = replace(
+        source_snapshot(), target=destination,
+        mirror_video_size=Size(width=1280, height=720), stream=handle,
+    )
+    persistence.record(state)
+    assert isinstance(await persistence.flush(), Ok)
+    assert store.states[0].mirror_video_size is None
+    assert store.states[0].stream is None
+
+
+def test_transient_mirror_fields_are_in_memory_only():
+    assert "mirror_video_size" in SessionSnapshot.__dataclass_fields__
+    assert "mirror_video_policy" not in SessionSnapshot.__dataclass_fields__
+    assert "mirror_video_size" not in SavedReceiver.__dataclass_fields__
+    assert "mirror_video_policy" not in SavedReceiver.__dataclass_fields__
+    assert "mirror_video_size" not in StartRequest.__dataclass_fields__
+    assert "mirror_video_policy" not in StartRequest.__dataclass_fields__
+    assert "mirror_video_size" not in {name for name, _ in codecs._SESSION_FIELDS}
+    assert "video_size" not in {name for name, _ in codecs._STREAM_FIELDS}
+    assert "mirror_video_policy" not in {name for name, _ in codecs._RECOVERY_FIELDS}
+    assert "mirror_video_size" not in {name for name, _ in codecs._RECOVERY_FIELDS}
+    from airplay_linux.diagnostics.activity import ALLOWED_FIELDS
+    assert "mirror_video_policy" not in ALLOWED_FIELDS
+    assert "mirror_video_size" not in ALLOWED_FIELDS
 
 def test_a_credential_prompt_is_removed_before_snapshot_retention():
     receiver_target = target()
