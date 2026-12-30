@@ -98,6 +98,7 @@ def test_target_resolution_patch_executes_carried_contract() -> None:
         "cleanup_timeout_retry",
         "candidate_codec_equivalence",
         "h264_unusable_sps_refused",
+        "hevc_unusable_format_refused",
         "resolution_aliases_refused",
         "attempt_target_required",
         "cli_attempt_target_required",
@@ -295,6 +296,19 @@ def test_resolution_failure_trace_is_published_after_cleanup() -> None:
     assert trace["status"]["resolution_failures"] == [{
         "target": "192.0.2.10",
         "attempt_id": "00000000-0000-4000-8000-000000000001",
+        "code": "resolution_unsupported",
+    }]
+
+
+def test_hevc_unusable_format_publishes_correlated_resolution_refusal() -> None:
+    trace = one_trace("hevc_unusable_format_refused")
+    attempt = "00000000-0000-4000-8000-000000000001"
+    assert trace["attempt_id"] == attempt
+    assert trace["completed"] is False
+    assert trace["status"].get("streams", []) == []
+    assert trace["status"]["resolution_failures"] == [{
+        "target": "192.0.2.10",
+        "attempt_id": attempt,
         "code": "resolution_unsupported",
     }]
 

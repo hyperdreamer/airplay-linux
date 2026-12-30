@@ -22,7 +22,7 @@ EXPECTED_PATCHES = {
     "0002-status-report-selected-source.patch": "0927e2d24abf63f413441a3a291c545288eb09e7b3dca102d3f328bb4b764dc7",
     "0003-capability-tokens.patch": "482e7ec85940b35381686730ae248b491065bfc66d28ec449b62717e0d803567",
     "0004-target-volume.patch": "d5d3359c93fcaf408e7495053de029194c47c193b5e1bf1a33d2466eafaae5c5",
-    "0005-target-resolution.patch": "01e6c4b7fc465d267263f37cf62ce6d03baaa8bfa8dc76f240bb1676a1b83c01",
+    "0005-target-resolution.patch": "1a482e6e46f89391b50daabb17e96017d40993e8b402da7537ad5f677586f12b",
 }
 LEGACY_PATCH_NAMES = (
     "0001-capture-report-selected-source.patch",

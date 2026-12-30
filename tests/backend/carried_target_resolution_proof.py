@@ -447,6 +447,7 @@ func (i *ReceiverInfo) RequiredPairingCredential() PairingCredential { return i.
 type ResolutionProofIO struct {
 	Candidates         []VideoSize
 	HEVC               bool
+	UnusableHEVCFormat bool
 	MediaFirst         bool
 	Digest             bool
 	SetupError         error
@@ -759,7 +760,16 @@ func (b *BroadcastSink) AsCapture() *ScreenCapture {
 		size = ProofIO.Encoded
 	}
 	c := newProofCapture()
-	c.frames = &proofEncodedReader{unit: VideoAccessUnit{AnnexB: proofH264AccessUnit(size), PTS: time.Now()}, stop: c.stopped}
+	unit := proofH264AccessUnit(size)
+	if ProofIO != nil && ProofIO.UnusableHEVCFormat {
+		unit = []byte{
+			0, 0, 0, 1, 0x40, 0x01,
+			0, 0, 0, 1, 0x42, 0x01,
+			0, 0, 0, 1, 0x44, 0x01,
+			0, 0, 0, 1, 0x26, 0x01, 0x80,
+		}
+	}
+	c.frames = &proofEncodedReader{unit: VideoAccessUnit{AnnexB: unit, PTS: time.Now()}, stop: c.stopped}
 	b.capture = c
 	return c
 }
@@ -1533,6 +1543,33 @@ func TestResolutionStatusEnvelopes(t *testing.T) {
 	once.Do(func() { close(end) })
 	<-finished
 	d.streamWorkers.Wait()
+}
+
+func TestResolutionHEVCUnusableFormatPublishesCorrelatedRefusal(t *testing.T) {
+	io := &airplay.ResolutionProofIO{
+		Candidates: []airplay.VideoSize{{Width: 1920, Height: 1080}},
+		HEVC: true, UnusableHEVCFormat: true,
+	}
+	d, entry := configuredResolutionDaemon(t, io, airplay.VideoSize{Width: 1920, Height: 1080})
+	d.cfg.VideoCodec = airplay.VideoCodecHEVC
+	resolutionWorker(d, entry)
+	d.streamWorkers.Wait()
+
+	status := d.handleStatus()
+	key := resolutionAttemptKey{target: entry.deviceIP, attemptID: entry.attemptID}
+	_, completed := d.resolutionCompleted[key]
+	if len(status.ResolutionFailures) != 1 || completed || len(status.Streams) != 0 {
+		t.Fatalf("hevc_unusable_format_not_correlated: failures=%d completed=%t streams=%d", len(status.ResolutionFailures), completed, len(status.Streams))
+	}
+	failure := status.ResolutionFailures[0]
+	if failure.Target != entry.deviceIP || failure.AttemptID != entry.attemptID || failure.Code != "resolution_unsupported" {
+		t.Fatalf("hevc_unusable_format_wrong_failure: %+v", failure)
+	}
+	encoded, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("TRACE_JSON={\"trace\":\"hevc_unusable_format_refused\",\"attempt_id\":%q,\"status\":%s,\"completed\":%t}\n", entry.attemptID, encoded, completed)
 }
 '''
 

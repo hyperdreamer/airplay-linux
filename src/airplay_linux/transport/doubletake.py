@@ -46,7 +46,7 @@ from airplay_linux.domain.relay import (
 )
 from airplay_linux.domain.resources import (
     AudioPolicy, AudioState, CaptureSource, Err, ErrorCode, MirrorVideoPolicy, Ok,
-    PhysicalMonitorSource, ReceiverCapabilities, Result, VirtualOutputSource, VolumeLevel,
+    PhysicalMonitorSource, ReceiverCapabilities, Result, Size, VirtualOutputSource, VolumeLevel,
 )
 from airplay_linux.process.daemon_registry import DaemonNotice, DaemonRegistry
 from airplay_linux.trust.coordinator import PairingCoordinator
@@ -793,7 +793,16 @@ class DoubleTakeTransport:
             return _failure(ErrorCode.invalid_input)
         if type(mirror_video_policy) is not MirrorVideoPolicy:
             return _failure(ErrorCode.invalid_input)
-        if mirror_video_policy.max_size is not None:
+        maximum = mirror_video_policy.max_size
+        if maximum is not None:
+            if type(maximum) is not Size:
+                return _failure(ErrorCode.invalid_input)
+            try:
+                MirrorVideoPolicy(max_size=Size(
+                    width=maximum.width, height=maximum.height,
+                ))
+            except (AttributeError, TypeError, ValueError):
+                return _failure(ErrorCode.invalid_input)
             if isinstance(source, VirtualOutputSource):
                 return _failure(ErrorCode.invalid_input)
             if not self._features.target_resolution:
@@ -860,7 +869,9 @@ class DoubleTakeTransport:
             self._retired.pop(stream.handle, None)
         stream.released = True
 
-    async def _verify_reported_source(self, stream: _Stream) -> Result[None]:
+    async def _verify_reported_source(
+        self, stream: _Stream,
+    ) -> Result[BackendStream | None]:
         verifier = self._source_verifier
         if verifier is None:
             return Ok(value=None)
@@ -1396,8 +1407,13 @@ class DoubleTakeTransport:
                 return _failure(ErrorCode.stale_event)
             if stream.abandoned or not stream.daemon.alive:
                 return _failure(ErrorCode.stale_event)
-            if observation is not None:
-                stream.handle = replace(stream.handle, video_size=observation.video_size)
+            final_observation = observation
+            if isinstance(source_checked, Ok) and source_checked.value is not None:
+                final_observation = source_checked.value
+            if final_observation is not None:
+                stream.handle = replace(
+                    stream.handle, video_size=final_observation.video_size,
+                )
         source_observation = stream.source_observation
         payload = EventEmpty()
         if (
@@ -1428,7 +1444,9 @@ class DoubleTakeTransport:
             self._emit(stream, TransportEventKind.ready, payload)
         return None
 
-    async def _poll_reported_source(self, stream: _Stream, deadline: float) -> Result[None]:
+    async def _poll_reported_source(
+        self, stream: _Stream, deadline: float,
+    ) -> Result[BackendStream | None]:
         loop = asyncio.get_running_loop()
         last_missing_source: SourceVerificationRefusal | None = None
         while self._clock.now() < deadline:
@@ -1481,7 +1499,7 @@ class DoubleTakeTransport:
                             stream.handle = replace(
                                 stream.handle, source_connector=observation.matched_connector,
                             )
-                        return verified
+                        return Ok(value=matches[0])
             # Every read shares the same absolute deadline; incomplete or foreign
             # observations cannot extend it or certify the requested connector.
             wake = loop.create_future()

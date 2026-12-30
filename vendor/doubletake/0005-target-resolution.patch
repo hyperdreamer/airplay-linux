@@ -1,5 +1,5 @@
 diff --git a/cmd/doubletake-ctl/main.go b/cmd/doubletake-ctl/main.go
-index b3a4b5ce5061793257daa36ef43f6a478c04660a..6f2462e2a951269ed095db001fb91af45266627d 100644
+index b3a4b5c..086b895 100644
 --- a/cmd/doubletake-ctl/main.go
 +++ b/cmd/doubletake-ctl/main.go
 @@ -1,204 +1,330 @@
@@ -352,7 +352,7 @@ index b3a4b5ce5061793257daa36ef43f6a478c04660a..6f2462e2a951269ed095db001fb91af4
  }
 diff --git a/cmd/doubletake-ctl/resolution_test.go b/cmd/doubletake-ctl/resolution_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..243d18528df8505573adf319424e0c707daa7f59
+index 0000000..71ceec0
 --- /dev/null
 +++ b/cmd/doubletake-ctl/resolution_test.go
 @@ -0,0 +1,56 @@
@@ -413,7 +413,7 @@ index 0000000000000000000000000000000000000000..243d18528df8505573adf319424e0c70
 +	}
 +}
 diff --git a/cmd/doubletake/main.go b/cmd/doubletake/main.go
-index 629c02a4d8c6bff885fb784826d469602c6d3402..86d1bfcebf9224e35d1a94a994de2ee9d7ec93e0 100644
+index 629c02a..86d1bfc 100644
 --- a/cmd/doubletake/main.go
 +++ b/cmd/doubletake/main.go
 @@ -1,683 +1,683 @@
@@ -1102,7 +1102,7 @@ index 629c02a4d8c6bff885fb784826d469602c6d3402..86d1bfcebf9224e35d1a94a994de2ee9
  	}
  }
 diff --git a/internal/airplay/client.go b/internal/airplay/client.go
-index 136d11e44d4f76f7340ad3b01f489f86db24f67b..ca18f1dc0aab6da2215012a3d1c755ea479702ef 100644
+index 136d11e..ca18f1d 100644
 --- a/internal/airplay/client.go
 +++ b/internal/airplay/client.go
 @@ -1,1581 +1,1582 @@
@@ -2689,10 +2689,10 @@ index 136d11e44d4f76f7340ad3b01f489f86db24f67b..ca18f1dc0aab6da2215012a3d1c755ea
  	return nil
  }
 diff --git a/internal/airplay/mirror.go b/internal/airplay/mirror.go
-index ec9bfeb845fb9e1ecf8e3c837d5a76896d1e9b6d..674d1b431e38ba071a854918f80f52e3b6e01626 100644
+index ec9bfeb..2602895 100644
 --- a/internal/airplay/mirror.go
 +++ b/internal/airplay/mirror.go
-@@ -1,2879 +1,2937 @@
+@@ -1,2879 +1,2948 @@
  package airplay
  
  import (
@@ -4251,6 +4251,17 @@ index ec9bfeb845fb9e1ecf8e3c837d5a76896d1e9b6d..674d1b431e38ba071a854918f80f52e3
  			if err := flushVCL(); err != nil {
  				return err
  			}
++			if s.maxResolution != nil {
++				width, height, ok := spsDimensions(raw)
++				if !ok {
++					s.clearEncodedVideoSize()
++					return fmt.Errorf("encoded video size: %w", ErrResolutionUnsupported)
++				}
++				if err := s.recordEncodedVideoSize(width, height); err != nil {
++					s.clearEncodedVideoSize()
++					return fmt.Errorf("encoded video size: %w", err)
++				}
++			}
  			latestSPS = raw
  		case 8: // PPS
  			latestPPS = raw
@@ -5654,10 +5665,10 @@ index ec9bfeb845fb9e1ecf8e3c837d5a76896d1e9b6d..674d1b431e38ba071a854918f80f52e3
  	}
  }
 diff --git a/internal/airplay/mirror_hevc.go b/internal/airplay/mirror_hevc.go
-index 598ec1924a52b317f2ed87a9b68b6c243cb3a7be..0785ee745b0cfed10c1374a74f4d688b5d4e88c1 100644
+index 598ec19..d7a16f9 100644
 --- a/internal/airplay/mirror_hevc.go
 +++ b/internal/airplay/mirror_hevc.go
-@@ -1,283 +1,285 @@
+@@ -1,283 +1,306 @@
  package airplay
  
  import (
@@ -5869,6 +5880,17 @@ index 598ec1924a52b317f2ed87a9b68b6c243cb3a7be..0785ee745b0cfed10c1374a74f4d688b
  			case 32:
  				current[0] = append(current[0][:0], raw...)
  			case 33:
++				if s.maxResolution != nil {
++					info, parsed := parseHEVCSPS(raw)
++					if !parsed {
++						s.clearEncodedVideoSize()
++						return fmt.Errorf("encoded HEVC video size: %w", ErrResolutionUnsupported)
++					}
++					if err := s.recordEncodedVideoSize(info.width, info.height); err != nil {
++						s.clearEncodedVideoSize()
++						return fmt.Errorf("encoded HEVC video size: %w", err)
++					}
++				}
  				current[1] = append(current[1][:0], raw...)
  			case 34:
  				current[2] = append(current[2][:0], raw...)
@@ -5898,14 +5920,24 @@ index 598ec1924a52b317f2ed87a9b68b6c243cb3a7be..0785ee745b0cfed10c1374a74f4d688b
  		if keyframe && hevcCodecConfigNeedsSend(primed, current, sent) {
  			config, configErr := buildHEVCSampleDescription(current[0], current[1], current[2])
  			if configErr != nil {
++				if s.maxResolution != nil {
++					s.clearEncodedVideoSize()
++					return fmt.Errorf("encoded HEVC video format: %w", ErrResolutionUnsupported)
++				}
  				return configErr
  			}
  			if info, parsed := parseHEVCSPS(current[1]); parsed {
 -				s.videoWidth, s.videoHeight = info.width, info.height
 +				if err := s.recordEncodedVideoSize(info.width, info.height); err != nil {
++					if s.maxResolution != nil {
++						s.clearEncodedVideoSize()
++					}
 +					return fmt.Errorf("encoded HEVC video size: %w", err)
 +				}
  				dbg("[STREAM] encoded HEVC content size from SPS: %dx%d", info.width, info.height)
++			} else if s.maxResolution != nil {
++				s.clearEncodedVideoSize()
++				return fmt.Errorf("encoded HEVC video size: %w", ErrResolutionUnsupported)
  			}
  			if err := s.sendCodecFrame(config, timestamp, VideoCodecHEVC); err != nil {
  				return fmt.Errorf("send HEVC codec: %w", err)
@@ -5945,7 +5977,7 @@ index 598ec1924a52b317f2ed87a9b68b6c243cb3a7be..0785ee745b0cfed10c1374a74f4d688b
  	}
  }
 diff --git a/internal/airplay/mirror_setup_test.go b/internal/airplay/mirror_setup_test.go
-index 68b944c4111105e51c093deb74377917d2847585..c1f8285d6810cc099c96e9485099cc7cd842f7ff 100644
+index 68b944c..cfcc194 100644
 --- a/internal/airplay/mirror_setup_test.go
 +++ b/internal/airplay/mirror_setup_test.go
 @@ -1,1609 +1,1850 @@
@@ -7801,7 +7833,7 @@ index 68b944c4111105e51c093deb74377917d2847585..c1f8285d6810cc099c96e9485099cc7c
 +}
 diff --git a/internal/airplay/resolution.go b/internal/airplay/resolution.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..5800cc72a553e3f7ceb839470d1bf1cf8f2bb09d
+index 0000000..5800cc7
 --- /dev/null
 +++ b/internal/airplay/resolution.go
 @@ -0,0 +1,90 @@
@@ -7895,8 +7927,90 @@ index 0000000000000000000000000000000000000000..5800cc72a553e3f7ceb839470d1bf1cf
 +	}
 +	return fitted, nil
 +}
+diff --git a/internal/airplay/reviewer_test.go b/internal/airplay/reviewer_test.go
+new file mode 100644
+index 0000000..816839a
+--- /dev/null
++++ b/internal/airplay/reviewer_test.go
+@@ -0,0 +1,76 @@
++package airplay
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++)
++
++func TestReviewerH264UnusableSPSOnNonIDRUpdate(t *testing.T) {
++	maximum := VideoSize{Width: 1920, Height: 1080}
++	valid := VideoAccessUnit{AnnexB: resolutionH264AccessUnit([]byte{0x67, 0x42, 0x00, 0x1f, 0xf4, 0x02, 0x80, 0x2d, 0xfe, 0x80, 0x10}), PTS: time.Now()}
++	makeSession := func(units ...VideoAccessUnit) (*MirrorSession, *resolutionRecordingConn, error) {
++		conn := &resolutionRecordingConn{}
++		s := &MirrorSession{dataConn: conn, maxResolution: &maximum, videoCodec: VideoCodecH264, streamDone: make(chan struct{}), firstFrameSent: make(chan struct{})}
++		err := s.StreamFrames(context.Background(), &ScreenCapture{frames: &resolutionFrameReader{units: units}}, 0)
++		return s, conn, err
++	}
++	_, control, controlErr := makeSession(valid)
++	if controlErr == nil || control.Len() == 0 {
++		t.Fatal("valid_control_failed")
++	}
++	invalid := VideoAccessUnit{PTS: time.Now()}
++	for _, nal := range [][]byte{{0x67, 0x42, 0x00, 0x1f}, {0x68, 0xce, 0x06, 0xe2}, {0x41, 0x80}} {
++		invalid.AnnexB = append(invalid.AnnexB, 0, 0, 0, 1)
++		invalid.AnnexB = append(invalid.AnnexB, nal...)
++	}
++	s, conn, err := makeSession(valid, invalid)
++	size, known := s.EncodedVideoSize()
++	if !errors.Is(err, ErrResolutionUnsupported) || conn.Len() != control.Len() || known {
++		t.Fatalf("unusable_nonidr_update_forwarded controlBytes=%d actualBytes=%d error=%v size=%+v known=%v", control.Len(), conn.Len(), err, size, known)
++	}
++}
++func TestReviewerHEVCUnusableSPSMapsResolutionRefusal(t *testing.T) {
++	maximum := VideoSize{Width: 1920, Height: 1080}
++	unit := VideoAccessUnit{PTS: time.Now()}
++	for _, nal := range [][]byte{{0x40, 0x01}, {0x42, 0x01}, {0x44, 0x01}, {0x26, 0x01, 0x80}} {
++		unit.AnnexB = append(unit.AnnexB, 0, 0, 0, 1)
++		unit.AnnexB = append(unit.AnnexB, nal...)
++	}
++	conn := &resolutionRecordingConn{}
++	s := &MirrorSession{dataConn: conn, maxResolution: &maximum, videoCodec: VideoCodecHEVC, streamDone: make(chan struct{}), firstFrameSent: make(chan struct{})}
++	err := s.StreamFrames(context.Background(), &ScreenCapture{frames: &resolutionFrameReader{units: []VideoAccessUnit{unit}}}, 0)
++	if !errors.Is(err, ErrResolutionUnsupported) {
++		t.Fatalf("unusable_hevc_sps_lost_resolution_refusal error=%v bytes=%d", err, conn.Len())
++	}
++}
++
++func TestReviewerHEVCUnusableUpdateClearsEvidence(t *testing.T) {
++	maximum := VideoSize{Width: 1920, Height: 1080}
++	makeUnit := func(sps []byte) VideoAccessUnit {
++		unit := VideoAccessUnit{PTS: time.Now()}
++		for _, nal := range [][]byte{{0x40, 0x01}, sps, {0x44, 0x01}, {0x26, 0x01, 0x80}} {
++			unit.AnnexB = append(unit.AnnexB, 0, 0, 0, 1)
++			unit.AnnexB = append(unit.AnnexB, nal...)
++		}
++		return unit
++	}
++	makeSession := func(units ...VideoAccessUnit) (*MirrorSession, *resolutionRecordingConn, error) {
++		conn := &resolutionRecordingConn{}
++		s := &MirrorSession{dataConn: conn, maxResolution: &maximum, videoCodec: VideoCodecHEVC, streamDone: make(chan struct{}), firstFrameSent: make(chan struct{})}
++		err := s.StreamFrames(context.Background(), &ScreenCapture{frames: &resolutionFrameReader{units: units}}, 0)
++		return s, conn, err
++	}
++	valid := makeUnit(resolutionHEVCSPS(1280, 720))
++	invalid := makeUnit([]byte{0x42, 0x01})
++	base, control, controlErr := makeSession(valid)
++	if size, known := base.EncodedVideoSize(); controlErr == nil || control.Len() == 0 || !known || size.Width != 1280 {
++		t.Fatal("valid_hevc_control_failed", controlErr, control.Len(), size, known)
++	}
++	updated, conn, err := makeSession(valid, invalid)
++	size, known := updated.EncodedVideoSize()
++	if !errors.Is(err, ErrResolutionUnsupported) || known || conn.Len() != control.Len() {
++		t.Fatalf("unusable_hevc_update_retained_evidence error=%v bytes=%d control=%d size=%+v known=%v", err, conn.Len(), control.Len(), size, known)
++	}
++}
 diff --git a/internal/airplay/video_codec.go b/internal/airplay/video_codec.go
-index b63218a63534f7fac793e7abc79c9835113c1f05..9686b012fdffa9f75413cfa88e61b5ecdce4bdcf 100644
+index b63218a..0ad381b 100644
 --- a/internal/airplay/video_codec.go
 +++ b/internal/airplay/video_codec.go
 @@ -1,139 +1,140 @@
@@ -7960,8 +8074,8 @@ index b63218a63534f7fac793e7abc79c9835113c1f05..9686b012fdffa9f75413cfa88e61b5ec
  // snapshot. The interoperable screen sender path uses AVC at the receiver's
  // nominal canvas. HEVC remains an explicit diagnostic override.
 -func (i *ReceiverInfo) selectVideo(requested VideoCodec, automaticHEVCAvailable bool) (videoSelection, error) {
--	_ = automaticHEVCAvailable // Retained for programmatic compatibility.
 +func (i *ReceiverInfo) selectVideo(requested VideoCodec, automaticHEVCAvailable bool, maximum ...*VideoSize) (videoSelection, error) {
+-	_ = automaticHEVCAvailable // Retained for programmatic compatibility.
 +	_ = automaticHEVCAvailable // Retained for programmatic compatibility.
 +	_ = maximum // Resolution fitting happens after receiver and codec selection.
  	if requested == "" {
@@ -8043,10 +8157,10 @@ index b63218a63534f7fac793e7abc79c9835113c1f05..9686b012fdffa9f75413cfa88e61b5ec
  	return width, height, nil
  }
 diff --git a/internal/daemon/daemon.go b/internal/daemon/daemon.go
-index eed221b6a0418cabc6a56aabd09141913d28b13d..e4db504eca17db5051ebf1db339d74574df5c6b6 100644
+index eed221b..450d697 100644
 --- a/internal/daemon/daemon.go
 +++ b/internal/daemon/daemon.go
-@@ -1,2268 +1,2406 @@
+@@ -1,2268 +1,2417 @@
  package daemon
  
  import (
@@ -9288,6 +9402,9 @@ index eed221b6a0418cabc6a56aabd09141913d28b13d..e4db504eca17db5051ebf1db339d7457
 -func (d *Daemon) handleConnect(req Request) Response {
 -	if req.Volume != nil && (*req.Volume < 0 || *req.Volume > 100) {
 +func (d *Daemon) handleConnect(request Request) Response {
++	if request.ResolutionFailureAck {
++		return d.invalidResolutionInput("invalid_input")
++	}
 +	if request.Volume != nil && (*request.Volume < 0 || *request.Volume > 100) {
  		return Response{OK: false, Error: "invalid connect audio intent"}
  	}
@@ -10381,7 +10498,15 @@ index eed221b6a0418cabc6a56aabd09141913d28b13d..e4db504eca17db5051ebf1db339d7457
 -func (d *Daemon) handleDisconnect(req Request) Response {
 +func (d *Daemon) handleDisconnect(request Request) Response {
 +	if request.AttemptID != "" {
++		if request.Target == "" || !validAttemptID(request.AttemptID) ||
++			request.MaxResolution != nil || request.Pin != "" || request.Audio != nil ||
++			request.Volume != nil || request.Port != 0 {
++			return d.invalidResolutionInput("invalid_input")
++		}
 +		return d.handleAttemptDisconnect(request)
++	}
++	if request.ResolutionFailureAck || request.MaxResolution != nil {
++		return d.invalidResolutionInput("invalid_input")
 +	}
 +	req := request
  	d.mu.Lock()
@@ -10537,7 +10662,7 @@ index eed221b6a0418cabc6a56aabd09141913d28b13d..e4db504eca17db5051ebf1db339d7457
  	return infos
  }
 diff --git a/internal/daemon/daemonclient/client.go b/internal/daemon/daemonclient/client.go
-index e74fe1bdf89a308cb59143c1b9f2e76e0ed34897..230a33ac1a7d82ee020fa28146e687d7ff5f540f 100644
+index e74fe1b..230a33a 100644
 --- a/internal/daemon/daemonclient/client.go
 +++ b/internal/daemon/daemonclient/client.go
 @@ -1,107 +1,147 @@
@@ -10690,7 +10815,7 @@ index e74fe1bdf89a308cb59143c1b9f2e76e0ed34897..230a33ac1a7d82ee020fa28146e687d7
  }
 diff --git a/internal/daemon/daemonclient/resolution_test.go b/internal/daemon/daemonclient/resolution_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..c5884d3e4efe7db0beef18360e7c1160ffad9a5f
+index 0000000..c5884d3
 --- /dev/null
 +++ b/internal/daemon/daemonclient/resolution_test.go
 @@ -0,0 +1,68 @@
@@ -10764,7 +10889,7 @@ index 0000000000000000000000000000000000000000..c5884d3e4efe7db0beef18360e7c1160
 +}
 diff --git a/internal/daemon/resolution.go b/internal/daemon/resolution.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..b65214b9561f19c24da288342ac95df150b3749b
+index 0000000..9438241
 --- /dev/null
 +++ b/internal/daemon/resolution.go
 @@ -0,0 +1,505 @@
@@ -11275,7 +11400,7 @@ index 0000000000000000000000000000000000000000..b65214b9561f19c24da288342ac95df1
 +}
 diff --git a/internal/daemon/resolution_test.go b/internal/daemon/resolution_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..3d4f7f7c2e082c764fa5a4f8dcf3392816b963bd
+index 0000000..3d4f7f7
 --- /dev/null
 +++ b/internal/daemon/resolution_test.go
 @@ -0,0 +1,412 @@
@@ -11690,4 +11815,106 @@ index 0000000000000000000000000000000000000000..3d4f7f7c2e082c764fa5a4f8dcf33928
 +		})
 +	}
 +	fmt.Println("TRACE_JSON={\"trace\":\"legacy_completion\"}")
++}
+diff --git a/internal/daemon/reviewer_test.go b/internal/daemon/reviewer_test.go
+new file mode 100644
+index 0000000..a84cbea
+--- /dev/null
++++ b/internal/daemon/reviewer_test.go
+@@ -0,0 +1,48 @@
++package daemon
++
++import (
++	"doubletake/internal/airplay"
++	"testing"
++)
++
++func TestReviewerTypedConnectRejectsDisconnectAcknowledgement(t *testing.T) {
++	target := "192.0.2.10"
++	attempt := "A"
++	entry := resolutionTestEntry(target, attempt, make(chan struct{}))
++	entry.state = StatePINRequired
++	entry.credentialCh = make(chan string, 1)
++	d := resolutionTestDaemon(entry)
++	response := d.handleConnect(Request{Cmd: "connect", Target: target, AttemptID: attempt, Pin: "review-credential", MaxResolution: &airplay.VideoSize{Width: 1920, Height: 1080}, ResolutionFailureAck: true})
++	if response.OK || response.Code != "invalid_input" || entry.state != StatePINRequired || len(entry.credentialCh) != 0 {
++		t.Fatalf("typed_invalid_connect_consumed_prompt response=%+v state=%v delivered=%d", response, entry.state, len(entry.credentialCh))
++	}
++}
++func TestReviewerTypedDisconnectRejectsConnectMembers(t *testing.T) {
++	target := "192.0.2.10"
++	attempt := "A"
++	key := resolutionAttemptKey{target: target, attemptID: attempt}
++	d := resolutionTestDaemon()
++	d.resolutionFailures[key] = ResolutionFailure{Target: target, AttemptID: attempt, Code: "resolution_unsupported"}
++	response := d.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: attempt, ResolutionFailureAck: true, Pin: "forbidden"})
++	if response.OK || response.Code != "invalid_input" || len(d.resolutionFailures) != 1 || len(d.resolutionCompleted) != 0 {
++		t.Fatalf("typed_invalid_disconnect_acknowledged response=%+v failures=%d completed=%d", response, len(d.resolutionFailures), len(d.resolutionCompleted))
++	}
++}
++
++func TestReviewerDecoderRequiresTarget(t *testing.T) {
++	_, err := decodeResolutionControlRequest([]byte(`{"cmd":"connect","attempt_id":"A","pin":"review-credential"}`))
++	if err == nil {
++		t.Fatal("decoder_accepted_missing_explicit_target")
++	}
++}
++
++func TestReviewerTypedAckWithoutAttemptCannotDisconnectAll(t *testing.T) {
++	done := make(chan struct{})
++	close(done)
++	entry := resolutionTestEntry("192.0.2.10", "A", done)
++	d := resolutionTestDaemon(entry)
++	response := d.handleDisconnect(Request{Cmd: "disconnect", ResolutionFailureAck: true})
++	if response.OK || response.Code != "invalid_input" || d.streams[entry.deviceIP] != entry || len(d.resolutionCompleted) != 0 {
++		t.Fatalf("typed_ack_without_attempt_disconnected_all response=%+v streams=%d completed=%d", response, len(d.streams), len(d.resolutionCompleted))
++	}
++}
+diff --git a/internal/daemon/typed_fields_test.go b/internal/daemon/typed_fields_test.go
+new file mode 100644
+index 0000000..ada284f
+--- /dev/null
++++ b/internal/daemon/typed_fields_test.go
+@@ -0,0 +1,42 @@
++package daemon
++
++import (
++	"testing"
++
++	"doubletake/internal/airplay"
++)
++
++func TestReviewerTypedDisconnectRejectsEveryConnectMember(t *testing.T) {
++	audio := false
++	volume := 30
++	fields := []struct {
++		name string
++		set  func(*Request)
++	}{
++		{name: "maximum", set: func(request *Request) {
++			request.MaxResolution = &airplay.VideoSize{Width: 1920, Height: 1080}
++		}},
++		{name: "pin", set: func(request *Request) { request.Pin = "credential-canary" }},
++		{name: "audio", set: func(request *Request) { request.Audio = &audio }},
++		{name: "volume", set: func(request *Request) { request.Volume = &volume }},
++		{name: "port", set: func(request *Request) { request.Port = 7000 }},
++	}
++	for _, field := range fields {
++		t.Run(field.name, func(t *testing.T) {
++			target, attempt := "192.0.2.10", "A"
++			done := make(chan struct{})
++			close(done)
++			entry := resolutionTestEntry(target, attempt, done)
++			d := resolutionTestDaemon(entry)
++			request := Request{
++				Cmd: "disconnect", Target: target, AttemptID: attempt,
++				ResolutionFailureAck: true,
++			}
++			field.set(&request)
++			response := d.handleDisconnect(request)
++			if response.OK || response.Code != "invalid_input" || d.streams[target] != entry || len(d.resolutionCompleted) != 0 {
++				t.Fatalf("typed_forbidden_disconnect_member_had_effect: response=%+v streamRetained=%t completed=%d", response, d.streams[target] == entry, len(d.resolutionCompleted))
++			}
++		})
++	}
 +}

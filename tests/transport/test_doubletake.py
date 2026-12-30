@@ -5489,3 +5489,67 @@ async def test_auto_readiness_finalizes_optional_encoded_size_without_polling(tm
     assert ready.stream == result.value
     assert ready.stream.video_size == video_size
     assert len(h.control.calls(BackendOperation.status)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("relay", "initial_size", "final_size"), [
+    (False, None, Size(width=960, height=540)),
+    (True, None, Size(width=960, height=540)),
+    (True, Size(width=1280, height=720), Size(width=960, height=540)),
+    (True, Size(width=1280, height=720), None),
+], ids=["source-only-telemetry", "source-adds-telemetry", "source-replaces-telemetry", "source-clears-telemetry"])
+async def test_auto_source_verified_final_row_supplies_encoded_size(
+    tmp_path, relay, initial_size, final_size,
+):
+    verifier = _production_source_verifier()
+    h = Harness(
+        tmp_path, source_verifier=verifier, physical_source=True,
+        source_reporting=True, source_reporting_complete=True,
+        target_resolution=True, credential_relay=relay,
+    )
+    source = BackendSource(type=1, width=1920, height=1080, x=0, y=0)
+
+    def sample(size):
+        status = _source_status(h.a, source).value
+        return Ok(value=replace(
+            status, streams=(replace(status.streams[0], video_size=size),),
+        ))
+
+    if relay:
+        h.control.results[BackendOperation.status].append(sample(initial_size))
+    h.control.results[BackendOperation.status].append(sample(final_size))
+
+    result = await h.start()
+
+    assert isinstance(result, Ok), result
+    assert result.value.source_connector == "DP-1"
+    ready = next(event for event in h.events if event.kind is TransportEventKind.ready)
+    assert ready.stream == result.value
+    assert len(h.control.calls(BackendOperation.status)) == (2 if relay else 1)
+    assert result.value.video_size == final_size
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["wrong_nested_type", "forged_even_bound", "forged_odd_bound"])
+async def test_forged_mirror_policy_refuses_before_allocation(tmp_path, kind):
+    h = resolution_harness(tmp_path)
+    policy = object.__new__(MirrorVideoPolicy)
+    if kind == "wrong_nested_type":
+        maximum = object()
+    else:
+        maximum = object.__new__(Size)
+        object.__setattr__(maximum, "width", 16386 if kind == "forged_even_bound" else 1919)
+        object.__setattr__(maximum, "height", 1080)
+    object.__setattr__(policy, "max_size", maximum)
+
+    try:
+        result = await h.start(mirror_video_policy=policy)
+    except Exception as error:
+        result = error
+
+    assert isinstance(result, Err) and result.error.code is ErrorCode.invalid_input, (
+        type(result).__name__, str(result), h.registry.ensure_calls, len(h.transport._streams),
+        len(h.control.journal.calls("request")),
+    )
+    assert h.registry.ensure_calls == 0
+    assert not h.transport._streams and not h.control.journal.calls("request")
