@@ -23,7 +23,7 @@ from airplay_linux.domain.operations import (
 from airplay_linux.domain.ports import Subscription
 from airplay_linux.domain.records import SavedReceiver
 from airplay_linux.domain.resources import (
-    AudioState, DisplayState, Err, ErrorCode, IntentStage, Mode, Ok,
+    AudioState, DisplayState, Err, ErrorCode, IntentStage, MirrorVideoPolicy, Mode, Ok,
     ReceiverCapabilities, ResolutionDecision, ResolutionEvidence, Size,
     StartRequest, TransportState, TrustState, VirtualOutputSource, VolumeLevel,
 )
@@ -666,10 +666,20 @@ class VirtualLifecycle(MirrorLifecycle):
         audio_runtime(ctx).start_volume = initial
         runtime.request = None
         operation = ctx.new_transport_lease(_current_context(ctx))
+        mirror_video_policy = MirrorVideoPolicy()
         ctx.apply(transport=TransportState.Connecting, intent_stage=IntentStage.starting)
         ctx.launch(
             Route.virtual, "transport_start", operation,
-            lambda policy=policy, initial=initial: self._with_backend_events(ctx, operation, lambda: self.deps.transport.start_stream(target, handle.source, policy, operation, initial_volume=initial), acquisition=True),
+            lambda policy=policy, initial=initial, mirror_video_policy=mirror_video_policy:
+                self._with_backend_events(
+                    ctx, operation,
+                    lambda: self.deps.transport.start_stream(
+                        target, handle.source, policy, operation,
+                        initial_volume=initial,
+                        mirror_video_policy=mirror_video_policy,
+                    ),
+                    acquisition=True,
+                ),
             acquisition=True,
         )
 
@@ -723,6 +733,8 @@ class VirtualLifecycle(MirrorLifecycle):
                     or handle.start_operation_id != ctx.state.operation_id
                     or not accept_transport(replace(ctx.state, stream=handle), event)
                 ):
+                    return True
+                if ctx.state.mode is Mode.MIRROR and not self._record_mirror_ready(ctx, event):
                     return True
                 if ctx.state.stream is None:
                     # A real transport can emit ready inside start_stream. Hold

@@ -1,0 +1,48 @@
+[
+  {
+    "trace": "lost_reply_newer_attempt",
+    "status": {
+      "ok": true,
+      "state": "streaming",
+      "device": "TV",
+      "device_ip": "192.0.2.10",
+      "has_audio": false,
+      "audio_muted": false,
+      "streams": [
+        {
+          "device": "TV",
+          "device_ip": "192.0.2.10",
+          "state": "streaming",
+          "has_audio": false,
+          "audio_muted": false,
+          "volume_state": "unrequested",
+          "audio_closed": true,
+          "attempt_id": "00000000-0000-4000-8000-000000000002"
+        }
+      ]
+    }
+  },
+  {
+    "trace": "unknown_attempt",
+    "status": {
+      "ok": true,
+      "state": "streaming",
+      "device": "TV",
+      "device_ip": "192.0.2.10",
+      "has_audio": false,
+      "audio_muted": false,
+      "streams": [
+        {
+          "device": "TV",
+          "device_ip": "192.0.2.10",
+          "state": "streaming",
+          "has_audio": false,
+          "audio_muted": false,
+          "volume_state": "unrequested",
+          "audio_closed": true,
+          "attempt_id": "00000000-0000-4000-8000-000000000002"
+        }
+      ]
+    }
+  }
+]

@@ -26,9 +26,10 @@ The older strings/links remain recorded fixture provenance and must not substitu
 
 ## Recognized help and capability contracts
 
-The historical v0.5 release capture and the locally extended volume surface are two exact
-accepted tables. The sender retains the pinned flag set, optionally plus the existing
-`-capabilities` flag. Volume introduces no sender flag or profile name.
+The historical v0.5 release capture, the locally extended volume surface and the target-resolution
+surface are three exact accepted ctl tables. The sender retains the pinned flag set, optionally
+plus the existing `-capabilities` flag. The volume and resolution patches add no sender flag or
+profile name.
 
 The legacy ctl command table is:
 
@@ -59,29 +60,57 @@ audio, pin order:
   unmute [target]                     Unmute mirrored audio (all streams, or only the given IP)
 ```
 
-Recognition checks the complete argument-signature table. Each of `volume` and `audio` must
-independently affirm **"only the given IP"** without a negation; a scope statement on another
-row cannot prove either operation. The existing disconnect/mute/unmute scope checks remain.
-The four-token advertisement produced by the full carried chain is exactly:
+The target-resolution ctl table is:
+
+```text
+  status                              Show daemon state and all active streams
+  discover                            Discover AirPlay devices on the network
+  devices                             List cached discovered devices
+  connect [target] [--audio on|off] [--volume <0-100>] [--max-resolution WIDTHxHEIGHT] [--attempt-id OPAQUE-ID] [PIN-or-password]  Start mirroring (to target IP, or first free device)
+  volume <0-100> [target]             Set mirrored audio level (all streams, or only the given IP)
+  audio off [target]                  Close mirrored audio (all streams, or only the given IP)
+  pin <PIN-or-password>               Submit pairing credentials for a waiting device
+  disconnect [target] [--attempt-id OPAQUE-ID] [--resolution-failure-ack]  Stop mirroring (all streams, or only the given IP)
+  mute [target]                       Mute mirrored audio (all streams, or only the given IP)
+  unmute [target]                     Unmute mirrored audio (all streams, or only the given IP)
+```
+
+Recognition checks the complete argument-signature table and each table's existing summary and
+scope requirements. The third table also requires exact summaries and a closed advertisement token
+set. Each of `volume` and `audio` must independently affirm **"only the given IP"** without a
+negation. Each target-scoped `disconnect`, `mute` and `unmute` row keeps its existing scope check.
+A scope statement on another row cannot prove an operation.
+The five-token advertisement produced by the full carried chain is exactly:
 
 ```text
 capabilities-v1
 status-source
 status-source-complete
 target-volume
+target-resolution
 ```
 
 | Help and token evidence | Recognition |
 | --- | --- |
-| Exact legacy table, pinned sender | `doubletake-0.5`, `target_volume=false` |
-| Exact legacy table, source sender plus `capabilities-v1` and `status-source` | `doubletake-0.5+source`, `target_volume=false` |
-| Exact extended table, either accepted sender flag set, `capabilities-v1`, `status-source`, `target-volume` | Existing sender-derived profile, `target_volume=true` |
-| Extended table without its tokens; `target-volume` with the old table; partial, malformed, negated or borrowed new scope | `doubletake-unknown`, all gates false; refuse the whole backend |
+| Exact legacy table, pinned sender | `doubletake-0.5`, `target_volume=false`, `target_resolution=false` |
+| Exact legacy table, source sender plus `capabilities-v1` and `status-source` | `doubletake-0.5+source`, source reporting enabled, `target_volume=false`, `target_resolution=false` |
+| Exact volume table, either accepted sender, `capabilities-v1`, `status-source`, `target-volume` | Sender-derived profile, `target_volume=true`, `target_resolution=false` |
+| Exact resolution table, either accepted sender, the volume requirements and `target-resolution` | Sender-derived profile, `target_volume=true`, `target_resolution=true` |
+| Exact resolution table with its required schema/source/volume tokens and no `target-resolution` | Auto and credential relay recognized, `target_volume=true`, `credential_relay=true`, `target_resolution=false` |
+| Coherent historical legacy/source/volume evidence above, with additional unrelated tokens or `target-resolution` | Existing auto and credential-relay recognition, sender-derived profile and historical volume result, `target_resolution=false` |
+| Exact resolution table with an unknown extra token or missing a required schema/source/volume token | `doubletake-unknown`, public feature booleans false, whole-surface refusal |
+| Legacy table advertising `target-volume`, volume table missing required schema/source/volume tokens, or source sender missing schema/source tokens | Existing incoherent-pair refusal, `doubletake-unknown`, public feature booleans false |
+| Partial or malformed command table, third-table signature/summary mutation, negated or borrowed required scope, or unknown sender surface | `doubletake-unknown`, public feature booleans false, whole-surface refusal |
 
-Source reporting still requires the source sender help surface and its existing tokens.
-`source_reporting_complete` independently requires `status-source-complete`; `target-volume`
-cannot grant completeness, physical identity, owned control or any private trust gate. Unknown
-tokens grant nothing. A half-installed sender/ctl pair must be repaired as a pair.
+`status-source-complete` independently enables complete source reporting. It is optional for
+recognizing `target_resolution`, while Mirror admission still requires complete source evidence.
+`target_resolution` is its own public capability. It grants no ownership, keyring, physical-source,
+credential-transaction or trust authority. A helper/ctl mismatch cannot establish a profile.
+
+The carried 0005 ctl `usage()` emits the third table above. The executable carried-source
+regression builds the ctl main, executes its help and the sender's carried help/advertisement path,
+and passes those outputs through `features_from_help` before constructing capped argv.
+The full five-patch native build also verifies this help-to-capability handoff.
 
 ## Typed operations and receipts
 
@@ -108,6 +137,73 @@ proven. A profile that cannot carry those original choices is refused before pro
 credential is one final argv element. `ProfileCommand.secret_indices` contains exactly
 `len(argv) - 1`, and every redacted argv projection replaces that element with the fixed redaction
 token. The historical targetless `pin` command is never invoked.
+
+The capped connect form appends `--max-resolution WIDTHxHEIGHT` and
+`--attempt-id <Start-ID>` after the optional audio/volume choices. The canonical Mirror form is
+
+```text
+doubletake-ctl -socket SOCKET connect 192.0.2.10 --audio off --max-resolution 1920x1080 --attempt-id START_ID
+```
+
+A credential continuation uses the same target and Start ID, with the credential as the final
+argv element:
+
+```text
+doubletake-ctl -socket SOCKET connect 192.0.2.10 --audio on --volume 30 --max-resolution 1920x1080 --attempt-id START_ID CREDENTIAL
+```
+
+`ProfileCommand.secret_indices` contains only `len(argv) - 1` for that credential-bearing form.
+Redacted argv replaces the final element. Capped acquisition uses `str(start_context.operation_id)`
+for connect, credential continuation, status correlation, refusal and cleanup. If the backend has
+not independently proved `target_resolution`, the capped connect is refused before process
+creation.
+
+### Target-resolution request and status wire forms
+
+The ctl sends the following resolution-bearing connect envelope. Audio and volume fields remain
+optional, and `pin` is present for credential continuation.
+
+```json
+{"cmd":"connect","target":"192.0.2.10","audio":false,"max_resolution":{"width":1920,"height":1080},"attempt_id":"START_ID"}
+```
+
+An attempt-aware terminal refusal cleanup uses
+
+```json
+{"cmd":"disconnect","target":"192.0.2.10","attempt_id":"START_ID","resolution_failure_ack":true}
+```
+
+Resolution-bearing request envelopes reject duplicate JSON member names, unknown fields, malformed
+attempt IDs and invalid maximum dimensions before request handling. A supplied maximum is an exact
+pair of even integers in the inclusive range 2 through 16384 and requires target and attempt ID.
+
+A streaming status row distinguishes fitted and encoded dimensions:
+
+```json
+{"device":"TV","device_ip":"192.0.2.10","state":"streaming","attempt_id":"START_ID","effective_width":1000,"effective_height":562,"video_width":996,"video_height":560}
+```
+
+A terminal failure appears in the top-level status envelope as
+
+```json
+{"ok":true,"state":"idle","has_audio":false,"audio_muted":false,"resolution_failures":[{"target":"192.0.2.10","attempt_id":"START_ID","code":"resolution_unsupported"}]}
+```
+
+The only resolution failure code is `resolution_unsupported`. The Python domain diagnostic is
+`unsupported_mode`. Status observations are eligible only when the row target and attempt ID both
+match the current Start. Missing or malformed encoded dimensions do not establish capped readiness.
+
+Attempt-aware disconnect replies have a fixed target, attempt ID and typed outcome. Outcomes are
+`active_stopped`, `failure_acknowledged`, `already_retired` and `attempt_mismatch`. A successful
+reply for the original attempt remains valid while a newer attempt is streaming at the same target.
+The daemon retains completion evidence for its lifetime, so repeating cleanup after a lost reply can
+return `already_retired`. A replacement daemon has a different owner identity and does not inherit
+that evidence. A timeout or mismatched reply keeps cleanup pending for `RetryCleanup` with the
+original Start ID.
+
+The target-resolution capability is public help/token evidence only. It does not supply the private
+receipt-backed ownership, endpoint, physical-source, credential-service, trust or cleanup authority
+used by production composition.
 
 The `connect` row proves credential relay only when its signature and exact pinned summary match the
 recognized table. Extended `volume`, `audio`, `disconnect`, `mute` and `unmute` rows each need an

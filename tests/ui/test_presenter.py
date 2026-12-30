@@ -965,6 +965,22 @@ def virtual_snapshot(prepared: PresenterRig, letter: str = "a", **overrides: Any
     return prepared.snapshot(letter, **defaults)
 
 
+@pytest.mark.asyncio
+async def test_mirror_telemetry_never_becomes_virtual_resolution_candidate(
+    rig: PresenterRig,
+):
+    await rig.start()
+    virtual_snapshot(rig, "a")
+    await rig.settle()
+    before = rig.presenter._resolution_choices(RECEIVER_A)
+    virtual_snapshot(rig, "a", mirror_video_size=Size(width=1280, height=720))
+    await rig.settle()
+    after = rig.presenter._resolution_choices(RECEIVER_A)
+    assert after == before
+    assert not rig.commands_of(ChooseResolution)
+    assert not rig.commands_of(ChangeResolution)
+
+
 # ------------------------------------------------------------- mode switching
 
 

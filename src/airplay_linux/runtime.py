@@ -46,7 +46,7 @@ from airplay_linux.display.removal import DisplayRemover
 from airplay_linux.domain.operations import InstanceId, OperationContext
 from airplay_linux.domain.ports import ProcessPort
 from airplay_linux.domain.identity import ReceiverId
-from airplay_linux.domain.resources import Diagnostic, Err, ErrorCode, Ok, Result
+from airplay_linux.domain.resources import Diagnostic, Err, ErrorCode, MirrorVideoPolicy, Ok, Result
 from airplay_linux.policy.audio import PipeWirePortalAudioProbe
 from airplay_linux.policy.capabilities import EnvironmentProbe
 from airplay_linux.process.authority import SharedRootAuthority
@@ -277,12 +277,15 @@ class RuntimeConfig:
     state_root: Path
     runtime_root: Path
     live: bool = True
+    mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "state_root", _absolute("state_root", self.state_root))
         object.__setattr__(self, "runtime_root", _absolute("runtime_root", self.runtime_root))
         if type(self.live) is not bool:
             raise TypeError("live must be a bool")
+        if type(self.mirror_video_policy) is not MirrorVideoPolicy:
+            raise TypeError("mirror_video_policy must be a MirrorVideoPolicy")
 
 
 def compose_handlers(deps: ManagerDeps) -> Mapping[Route, Handler]:
@@ -732,6 +735,7 @@ async def _compose_production(
         capabilities=capabilities,
         restart_daemon=registry.restart,
         credential_recovery=credential_recovery,
+        mirror_video_policy=config.mirror_video_policy,
     )
 
     manager = compose_manager(deps)
@@ -913,6 +917,8 @@ async def build_runtime(
         if not isinstance(deps_override, ManagerDeps):
             raise TypeError("deps override must be a ManagerDeps")
         deps = _with_overrides(deps_override, provided)
+        if deps.mirror_video_policy != config.mirror_video_policy:
+            deps = replace(deps, mirror_video_policy=config.mirror_video_policy)
         manager_for_persistence = compose_manager(deps)
         registry = _NoopRegistry()
         persistence = SessionPersistence(manager_for_persistence, deps.sessions)

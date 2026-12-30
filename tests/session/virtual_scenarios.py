@@ -5,7 +5,13 @@ from dataclasses import replace
 
 from airplay_linux.domain.messages import EmptyPayload, TransportEvent, TransportEventKind
 from airplay_linux.domain.operations import StreamHandle
-from airplay_linux.domain.resources import Ok, ResolutionDecision, ResolutionEvidence, Size
+from airplay_linux.domain.resources import (
+    MirrorVideoPolicy,
+    Ok,
+    ResolutionDecision,
+    ResolutionEvidence,
+    Size,
+)
 from airplay_linux.session.engine import SessionManager
 from airplay_linux.session.mirror import build_lifecycle_handlers
 from airplay_linux.session.testing import SessionRig
@@ -33,8 +39,14 @@ class ContextTransport(FakeTransport):
         super().__init__()
         self.ready = ready
 
-    async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
-        result = await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+    async def start_stream(
+        self, destination, source, audio, operation, *, initial_volume=None,
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+    ):
+        result = await super().start_stream(
+            destination, source, audio, operation, initial_volume=initial_volume,
+            mirror_video_policy=mirror_video_policy,
+        )
         if isinstance(result, Ok) and self.ready:
             self.emit(TransportEvent(
                 kind=TransportEventKind.ready, receiver_id=destination.receiver_id,

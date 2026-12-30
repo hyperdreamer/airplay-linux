@@ -20,8 +20,8 @@ from airplay_linux.domain.messages import (
 from airplay_linux.domain.operations import InstanceId, StreamHandle
 from airplay_linux.domain.records import DaemonRecord
 from airplay_linux.domain.resources import (
-    AudioState, Diagnostic, DisplayState, Err, ErrorCode, IntentStage, Mode, Ok,
-    PhysicalMonitorSource, Result, TransportState, TrustState, VolumeLevel,
+    AudioState, Diagnostic, DisplayState, Err, ErrorCode, IntentStage, MirrorVideoPolicy,
+    Mode, Ok, PhysicalMonitorSource, Result, TransportState, TrustState, VolumeLevel,
 )
 
 from .cleanup import runtime_for
@@ -335,9 +335,13 @@ class ReconnectLifecycle(VirtualLifecycle):
             initial = None
         audio_runtime(ctx).start_volume = initial
         operation = ctx.new_transport_lease(_current_context(ctx))
+        mirror_policy = (
+            self.deps.mirror_video_policy
+            if ctx.state.mode is Mode.MIRROR else MirrorVideoPolicy()
+        )
         ctx.apply(transport=TransportState.Connecting, intent_stage=IntentStage.starting)
 
-        async def start(policy=policy, initial=initial):
+        async def start(policy=policy, initial=initial, mirror_policy=mirror_policy):
             # Selection/probe may have crossed an await. Check the discovery
             # authority again before handing any command to the transport.
             view = self.deps.discovery.current(ctx.state.receiver_id)
@@ -347,7 +351,11 @@ class ReconnectLifecycle(VirtualLifecycle):
             self.deps.transport.update_target(target, ctx.state.receiver_id)
             return await self._with_backend_events(
                 ctx, operation,
-                lambda: self.deps.transport.start_stream(target, source, policy, operation, initial_volume=initial),
+                lambda: self.deps.transport.start_stream(
+                    target, source, policy, operation,
+                    initial_volume=initial,
+                    mirror_video_policy=mirror_policy,
+                ),
                 acquisition=True,
             )
 
@@ -393,6 +401,8 @@ class ReconnectLifecycle(VirtualLifecycle):
                 return True
             _runtime(ctx).last_instance = handle.daemon_instance_uuid
             ctx.apply(stream=handle, transport=TransportState.Connecting, intent_stage=IntentStage.starting)
+            if ctx.state.mode is Mode.MIRROR:
+                ctx.apply(mirror_video_size=handle.video_size)
             if runtime.resume_after_start:
                 runtime.resume_after_start = False
                 self._pause(ctx, "retry")
@@ -407,11 +417,30 @@ class ReconnectLifecycle(VirtualLifecycle):
                 # Preserve MirrorLifecycle's accepted-stream contract. Virtual
                 # setup still waits for a fenced ready event before verification.
                 self._stream_ready(ctx)
+                for submission_id in tuple(ctx.credential_settlements):
+                    self._maybe_report_credential_connected(ctx, submission_id)
             return True
         return super()._effect(ctx, message)
 
     def _connection_failed(self, ctx, error):
         ctx.cancel_audio()
+        if (
+            ctx.state.mode is Mode.MIRROR and self.deps.mirror_video_policy.max_size is not None
+            and error.code in (ErrorCode.unsupported_mode, ErrorCode.cleanup_timeout)
+        ):
+            self._refuse_mirror_resolution(ctx)
+            ctx.cancel_timers()
+            uncertain = error.code is ErrorCode.cleanup_timeout
+            runtime = _runtime(ctx)
+            runtime.release_failed = uncertain
+            runtime.failure_after_stop = diagnostic(ErrorCode.unsupported_mode) if uncertain else None
+            ctx.apply(
+                stream=(ctx.state.stream or ctx._mirror_start_handle) if uncertain else None,
+                audio=AudioState.Disabled, last_error=error, intent_stage=IntentStage.active,
+                transport=TransportState.Failed, cleanup_pending=uncertain, next_retry_at=None,
+                mirror_video_size=None,
+            )
+            return
         ctx.apply(transport_lease_id=None, audio=AudioState.Disabled, last_error=error,
                   intent_stage=IntentStage.active)
         if error.code is ErrorCode.daemon_failed:
@@ -419,7 +448,7 @@ class ReconnectLifecycle(VirtualLifecycle):
         elif error.code in _TERMINAL:
             ctx.cancel_timers()
             ctx.apply(transport=TransportState.Failed, next_retry_at=None)
-        elif error.code in (ErrorCode.ownership_mismatch, ErrorCode.trust_cleanup_required):
+        elif error.code in (ErrorCode.ownership_mismatch, ErrorCode.trust_cleanup_required, ErrorCode.cleanup_timeout):
             ctx.apply(transport=TransportState.Failed, cleanup_pending=True, next_retry_at=None)
         else:
             ctx.apply(transport=TransportState.Reconnecting)
@@ -438,6 +467,13 @@ class ReconnectLifecycle(VirtualLifecycle):
             return True
         if event.kind is TransportEventKind.failed:
             error = event.payload.diagnostic if isinstance(event.payload, FailurePayload) else diagnostic(ErrorCode.transport_failed)
+            if ctx.state.mode is Mode.MIRROR and self.deps.mirror_video_policy.max_size is not None:
+                if ctx.state.stream is None:
+                    ctx._mirror_start_handle = event.stream
+                    self._connection_failed(ctx, error)
+                    return True
+                if error.code is ErrorCode.unsupported_mode:
+                    self._refuse_mirror_resolution(ctx)
             if error.code is ErrorCode.daemon_failed:
                 self._request_local(ctx, event.daemon_instance_uuid)
                 return True
@@ -446,6 +482,8 @@ class ReconnectLifecycle(VirtualLifecycle):
             self._network_lost(ctx, error)
             return True
         if event.kind is TransportEventKind.ready:
+            if ctx.state.mode is Mode.MIRROR and not self._record_mirror_ready(ctx, event):
+                return True
             if event.context.trust_generation == ctx.state.trust_generation:
                 self._stream_ready(ctx)
             return True
@@ -467,7 +505,8 @@ class ReconnectLifecycle(VirtualLifecycle):
                     connector=handle.source_connector, portal_restore_token=None,
                 ))
             runtime = _virtual_runtime(ctx)
-            ctx.apply(transport=TransportState.Streaming, intent_stage=IntentStage.active)
+            ctx.apply(transport=TransportState.Streaming, intent_stage=IntentStage.active,
+                      mirror_video_size=handle.video_size)
             if runtime.ready_stream != handle:
                 runtime.ready_stream = handle
                 if ctx.state.audio_policy.enabled:
@@ -527,6 +566,8 @@ class ReconnectLifecycle(VirtualLifecycle):
             _runtime(ctx).local_required = False
             ctx.apply(next_retry_at=None, reconnect_attempt=0)
         if isinstance(message, RetryCleanup) and _runtime(ctx).release_failed and not runtime_for(ctx).active:
+            if ctx.state.stream is None:
+                return True
             ctx.apply(cleanup_pending=False, intent_stage=IntentStage.active)
             self._pause(ctx, "network")
             return True

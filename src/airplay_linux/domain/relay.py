@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from .identity import _validate_generation
+from .resources import MirrorVideoPolicy
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -38,6 +39,14 @@ class RelayStartOptions:
     target_volume_proven: bool
     audio: AudioPolicy | None
     initial_volume: VolumeLevel | None
+    mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy()
+    attempt_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.mirror_video_policy) is not MirrorVideoPolicy:
+            raise TypeError("mirror_video_policy must be a MirrorVideoPolicy")
+        if self.attempt_id is not None and not isinstance(self.attempt_id, str):
+            raise TypeError("attempt_id must be a string or None")
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -10,7 +10,8 @@ from uuid import UUID
 import pytest
 
 from airplay_linux.domain import ports
-from airplay_linux.domain.resources import Err, ErrorCode, Ok, VolumeLevel
+from airplay_linux.domain.records import SessionSnapshot
+from airplay_linux.domain.resources import Err, ErrorCode, Ok, Size, VolumeLevel
 from airplay_linux.testing.adapters import Deferred, FakeDiscovery, MemoryReceiverStore
 from airplay_linux.testing.builders import target
 from airplay_linux.diagnostics import diagnostic
@@ -23,6 +24,30 @@ from test_reservation_codecs import (
     assert_refused, cleanup_documents, malformed_documents, owner_document,
     persistence_refusal, receipt_states, reservation, supervisor_document, verdict_document,
 )
+
+
+def test_mirror_telemetry_does_not_change_session_wire_bytes():
+    base = rich_snapshot()
+    with_size = replace(base, mirror_video_size=Size(width=1280, height=720))
+    assert codecs.encode_session(with_size) == codecs.encode_session(base)
+    assert b"mirror_video_size" not in codecs.encode_session(with_size)
+    assert b"video_size" not in codecs.encode_session(with_size)
+
+
+def test_prior_session_documents_load_without_mirror_evidence():
+    current = codecs.encode_session(rich_snapshot())
+    legacy_without_connector = json.loads(current)
+    legacy_without_connector["stream"].pop("source_connector")
+    payloads = (
+        codecs.encode_session(SessionSnapshot.idle(target().receiver_id)),
+        current,
+        json.dumps(legacy_without_connector).encode(),
+    )
+    for payload in payloads:
+        state = codecs.decode_session(payload)
+        assert state.mirror_video_size is None
+        if state.stream is not None:
+            assert state.stream.video_size is None
 
 
 async def test_legacy_store_roundtrip_is_byte_identical_while_new_types_are_strict(tmp_path):

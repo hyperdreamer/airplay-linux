@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from uuid import UUID
 
 import pytest
 
@@ -10,11 +11,24 @@ from airplay_linux.domain.messages import (
     DiscoveryEvent, EmptyPayload, FailurePayload, Pair, Retry, RetryCleanup, SetMuted,
     Start, Stop, SubmitPairing, TimerEvent, TransportEvent, TransportEventKind,
 )
-from airplay_linux.domain.operations import SensitiveText
-from airplay_linux.domain.records import SessionSnapshot
+from airplay_linux.domain.operations import InstanceId, ProcessIdentity, SensitiveText
+from airplay_linux.domain.records import DaemonRecord, SessionSnapshot
 from airplay_linux.domain.resources import (
-    AudioPolicy, AudioState, DisplayState, Err, ErrorCode, IntentStage, Mode, Ok, SessionPhase,
-    StartRequest, TransportState, TrustState, VolumeLevel,
+    AudioPolicy,
+    AudioState,
+    DisplayState,
+    Err,
+    ErrorCode,
+    IntentStage,
+    MirrorVideoPolicy,
+    Mode,
+    Ok,
+    SessionPhase,
+    Size,
+    StartRequest,
+    TransportState,
+    TrustState,
+    VolumeLevel,
 )
 from airplay_linux.session.engine import SessionManager
 from airplay_linux.session.reconnect import (
@@ -27,7 +41,10 @@ from virtual_scenarios import (
 )
 
 
-def recovery_rig(*, transport=None, restart=None, volume=False):
+def recovery_rig(
+    *, transport=None, restart=None, volume=False,
+    mirror_video_policy: MirrorVideoPolicy | None = None,
+):
     rig = make_rig(transport=transport)
     report = rig.deps.capabilities()
     rig.deps = replace(rig.deps, capabilities=lambda: replace(report, volume=volume))
@@ -35,6 +52,8 @@ def recovery_rig(*, transport=None, restart=None, volume=False):
         subscription.close()
     if restart is not None:
         rig.deps = replace(rig.deps, restart_daemon=restart)
+    if mirror_video_policy is not None:
+        rig.deps = replace(rig.deps, mirror_video_policy=mirror_video_policy)
     handlers = compose_reconnect_handlers(
         virtual_handlers(rig.deps), build_reconnect_handlers(rig.deps),
     )
@@ -60,6 +79,70 @@ async def start_session(rig, destination=None, *, mode=Mode.VIRTUAL, audio=False
 
 def starts(rig):
     return rig.journal.calls("transport.start_stream")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement",
+    ["same_address_endpoint_generation", "daemon_instance"],
+    ids=["endpoint-generation", "daemon-instance"],
+)
+async def test_composed_mirror_reconnect_preserves_cap_with_fresh_attempts(replacement):
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    replacement_instance = InstanceId(UUID(int=10))
+    transport = ContextTransport()
+    restart_gate = Deferred()
+
+    async def restart_daemon():
+        await restart_gate.wait()
+        return Ok(value=DaemonRecord(
+            schema_version=1,
+            instance_uuid=replacement_instance,
+            owner_token="reconnect-test-owner",
+            app=ProcessIdentity(pid=101, start_ticks=102),
+            supervisor=ProcessIdentity(pid=103, start_ticks=104),
+            daemon=ProcessIdentity(pid=105, start_ticks=106),
+            protocol_version="1",
+            socket_path="/fake/private/socket",
+            lifecycle="running",
+            runtime_directory="/fake/private",
+        ))
+
+    rig = recovery_rig(
+        transport=transport,
+        restart=restart_daemon if replacement == "daemon_instance" else None,
+        mirror_video_policy=policy,
+    )
+    destination = target()
+    await start_session(rig, destination, mode=Mode.MIRROR, audio=False)
+    first = starts(rig)[0]
+
+    kind = (
+        TransportEventKind.network_lost
+        if replacement == "same_address_endpoint_generation"
+        else TransportEventKind.daemon_exit
+    )
+    rig.transport.emit(stream_event(rig, kind, destination))
+    await settle(rig)
+    if replacement == "same_address_endpoint_generation":
+        rig.discovery.add_target(target(endpoint_generation=2))
+        await advance_retry(rig)
+    else:
+        rig.transport.daemon_instance_uuid = replacement_instance
+        restart_gate.resolve(None)
+        await settle(rig)
+
+    second = starts(rig)[1]
+    assert second["mirror_video_policy"] == {"max_size": {"width": 1920, "height": 1080}}
+    assert first["mirror_video_policy"] == {"max_size": {"width": 1920, "height": 1080}}
+    assert second["context"]["operation_id"] != first["context"]["operation_id"]
+    assert second["context"]["transport_lease_id"] != first["context"]["transport_lease_id"]
+    after = rig.manager.snapshot(destination.receiver_id)
+    assert after.stream is not None
+    if replacement == "same_address_endpoint_generation":
+        assert after.stream.endpoint_generation == 2
+    else:
+        assert after.stream.daemon_instance_uuid == replacement_instance
 
 
 async def advance_retry(rig):
@@ -453,17 +536,22 @@ async def test_stale_reconnect_result_never_revives_or_tears_down_a_new_target(m
     gate = Deferred()
 
     class HeldReconnect(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             if len(self.journal.calls("transport.start_stream")) == 1 and not getattr(self, "held", False):
                 self.held = True
                 result = (await super().start_stream(
                     destination, source, audio, operation, initial_volume=initial_volume,
+                    mirror_video_policy=mirror_video_policy,
                 )
                           if outcome == "success" else Err(error=diagnostic(ErrorCode.transport_failed)))
                 await gate.wait()
                 return result
             return await super().start_stream(
                 destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
             )
 
     rig = recovery_rig(transport=HeldReconnect())
@@ -539,9 +627,13 @@ async def test_pairing_completion_waits_for_original_connection_before_reconnect
     gate = Deferred()
 
     class ConnectingPair(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             result = await super().start_stream(
                 destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
             )
             if not getattr(self, "asked", False):
                 self.asked = True
@@ -555,7 +647,8 @@ async def test_pairing_completion_waits_for_original_connection_before_reconnect
                 await gate.wait()
             return result
 
-    rig = recovery_rig(transport=ConnectingPair())
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    rig = recovery_rig(transport=ConnectingPair(), mirror_video_policy=policy)
     rig.discovery.add_target(target())
     rig.capture.add_physical(physical())
     await rig.manager.dispatch(Start(receiver_id=target().receiver_id, request=StartRequest(
@@ -581,6 +674,13 @@ async def test_pairing_completion_waits_for_original_connection_before_reconnect
     assert len(rig.transport.streams) == 1
     assert not rig.manager.pending_resources(pairing.receiver_id)
     assert len(starts(rig)) == 2
+    expected_policy = (
+        {"max_size": {"width": 1920, "height": 1080}}
+        if mode is Mode.MIRROR else {"max_size": None}
+    )
+    assert [call["mirror_video_policy"] for call in starts(rig)] == [
+        expected_policy, expected_policy,
+    ]
     assert not rig.display.removed
     assert not rig.capture.released
 
@@ -664,17 +764,22 @@ async def test_reconnect_completion_rechecks_discovery_even_before_its_notice(ou
     gate = Deferred()
 
     class Held(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             if not getattr(self, "held", False) and len(self.journal.calls("transport.start_stream")) == 1:
                 self.held = True
                 result = (await super().start_stream(
                     destination, source, audio, operation, initial_volume=initial_volume,
+                    mirror_video_policy=mirror_video_policy,
                 )
                           if outcome == "success" else Err(error=diagnostic(ErrorCode.transport_failed)))
                 await gate.wait()
                 return result
             return await super().start_stream(
                 destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
             )
 
     rig = recovery_rig(transport=Held())
@@ -699,6 +804,82 @@ async def test_reconnect_completion_rechecks_discovery_even_before_its_notice(ou
     if churn == "endpoint":
         await advance_retry(rig)
         assert rig.manager.snapshot(before.receiver_id).stream.endpoint_generation == 2
+
+
+@pytest.mark.asyncio
+async def test_resolution_refusal_is_terminal_for_current_intent():
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    rig = recovery_rig(mirror_video_policy=policy)
+    before = await start_session(rig, mode=Mode.MIRROR)
+    rig.transport.emit(stream_event(rig, TransportEventKind.failed, payload=FailurePayload(
+        diagnostic=diagnostic(ErrorCode.unsupported_mode),
+    )))
+    await settle(rig)
+    failed = rig.manager.snapshot(before.receiver_id)
+    assert failed.intent_active and failed.transport is TransportState.Failed
+    assert failed.last_error.code is ErrorCode.unsupported_mode
+    assert failed.next_retry_at is None and failed.stream is None
+    assert not failed.cleanup_pending
+    rig.scheduler.advance(300)
+    await settle(rig)
+    assert len(starts(rig)) == 1
+    await rig.manager.dispatch(Retry(receiver_id=before.receiver_id))
+    await settle(rig)
+    assert rig.manager.snapshot(before.receiver_id).transport is TransportState.Streaming
+    assert len(starts(rig)) == 2
+    assert starts(rig)[-1]["mirror_video_policy"] == {"max_size": {"width": 1920, "height": 1080}}
+
+
+@pytest.mark.asyncio
+async def test_resolution_cleanup_timeout_blocks_until_exact_retry():
+    rig = recovery_rig(mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)))
+    before = await start_session(rig, mode=Mode.MIRROR)
+    rig.transport.queue_result("stop_stream", Err(error=diagnostic(ErrorCode.cleanup_timeout)))
+    rig.transport.emit(stream_event(rig, TransportEventKind.failed, payload=FailurePayload(
+        diagnostic=diagnostic(ErrorCode.unsupported_mode),
+    )))
+    await settle(rig)
+    blocked = rig.manager.snapshot(before.receiver_id)
+    assert blocked.cleanup_pending and blocked.stream == before.stream
+    assert blocked.last_error.code is ErrorCode.cleanup_timeout
+    assert blocked.mirror_video_size is None and blocked.next_retry_at is None
+    await rig.manager.dispatch(Retry(receiver_id=before.receiver_id))
+    rig.scheduler.advance(300)
+    await settle(rig)
+    assert len(starts(rig)) == 1
+    await rig.manager.dispatch(RetryCleanup(receiver_id=before.receiver_id))
+    await settle(rig)
+    stopped = rig.manager.snapshot(before.receiver_id)
+    assert not stopped.cleanup_pending and stopped.stream is None
+    assert stopped.transport is TransportState.Failed
+    assert stopped.last_error.code is ErrorCode.unsupported_mode
+    releases = rig.journal.calls("transport.stop_stream")
+    assert len(releases) == 2
+    assert releases[0]["handle"] == releases[1]["handle"]
+    assert releases[1]["handle"]["start_operation_id"] == before.stream.start_operation_id
+    assert len(starts(rig)) == 1
+    await rig.manager.dispatch(Retry(receiver_id=before.receiver_id))
+    await settle(rig)
+    assert len(starts(rig)) == 2
+
+
+@pytest.mark.asyncio
+async def test_capped_initial_cleanup_timeout_blocks_automatic_reacquisition():
+    rig = recovery_rig(mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)))
+    rig.transport.queue_result("start_stream", Err(error=diagnostic(ErrorCode.cleanup_timeout)))
+    rig.discovery.add_target(target())
+    rig.capture.add_physical(physical())
+    await rig.manager.dispatch(Start(receiver_id=target().receiver_id, request=StartRequest(
+        mode=Mode.MIRROR, source=physical(), audio=AudioPolicy(enabled=False),
+    )))
+    await settle(rig)
+    state = rig.manager.snapshot(target().receiver_id)
+    assert state.cleanup_pending and state.next_retry_at is None
+    assert state.last_error.code is ErrorCode.cleanup_timeout
+    rig.scheduler.advance(60)
+    await rig.manager.dispatch(Retry(receiver_id=state.receiver_id))
+    await settle(rig)
+    assert len(starts(rig)) == 1
 
 
 @pytest.mark.asyncio

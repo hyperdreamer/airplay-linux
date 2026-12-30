@@ -610,6 +610,7 @@ def _load_stream(value: object) -> StreamHandle:
     fields["daemon_instance_uuid"] = InstanceId(UUID(str(fields["daemon_instance_uuid"])))
     fields["lease_id"] = LeaseId(UUID(str(fields["lease_id"])))
     fields["start_operation_id"] = OperationId(UUID(str(fields["start_operation_id"])))
+    fields["video_size"] = None
     return _construct(StreamHandle, fields)  # type: ignore[return-value]
 
 

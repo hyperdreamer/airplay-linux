@@ -32,6 +32,7 @@ from airplay_linux.domain.resources import (
     Err,
     ErrorCode,
     IntentStage,
+    MirrorVideoPolicy,
     Ok,
     PhysicalMonitorSource,
     RecoveryAction,
@@ -62,6 +63,7 @@ from airplay_linux.testing.adapters import (
     SequenceIds,
 )
 from airplay_linux.testing.builders import context, physical, service, target, virtual_handle
+from airplay_linux.session.testing import SessionRig
 from airplay_linux.testing.time import FakeClock, FakeScheduler
 
 MONITOR = Size(width=1920, height=1080)
@@ -86,6 +88,28 @@ def stream_handle(lease: int = 42) -> StreamHandle:
         lease_id=LeaseId(UUID(int=lease)),
         start_operation_id=OperationId(UUID(int=3)),
     )
+
+
+def test_fake_transport_records_mirror_policy_and_optional_video_size():
+    rig = SessionRig()
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    receiver = target()
+    operation = OperationContext(
+        operation_id=OperationId(UUID(int=1)),
+        session_generation=1,
+        endpoint_generation=receiver.endpoint_generation,
+    )
+    rig.transport.update_target(receiver, receiver.receiver_id)
+    result = run(rig.transport.start_stream(
+        receiver, None, AudioPolicy(), operation,
+        mirror_video_policy=policy,
+    ))
+    assert isinstance(result, Ok)
+    call = rig.transport.journal.calls("transport.start_stream")[-1]
+    assert call["mirror_video_policy"] == {
+        "max_size": {"width": 1920, "height": 1080},
+    }
+    assert result.value.video_size is None
 
 
 def test_volume_fake_normalizes_legacy_start_and_passes_explicit_receipt():

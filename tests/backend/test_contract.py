@@ -12,11 +12,14 @@ from types import SimpleNamespace
 
 import pytest
 
+import airplay_linux.backend.contract as backend_contract
+
 from airplay_linux.backend.contract import (
     BackendFeatures,
     BackendSource,
     BackendStream,
     DevicesReply,
+    DisconnectReply,
     StatusReply,
     _decode_source,
     decode_devices,
@@ -25,7 +28,8 @@ from airplay_linux.backend.contract import (
     probe_backend,
 )
 from airplay_linux.domain.ports import CommandOutput, CommandSpec
-from airplay_linux.domain.resources import Err, ErrorCode, Ok
+from airplay_linux.domain.resources import Err, ErrorCode, Ok, Size
+from .target_resolution_fixture import load_target_resolution_help
 
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "backend"
@@ -1372,3 +1376,268 @@ def test_empty_device_name_is_still_refused_for_a_live_stream():
 
     assert isinstance(result, Err)
     assert result.error.code is ErrorCode.dependency_incompatible
+
+
+def test_target_resolution_third_table_and_token_matrix():
+    sender, ctl, tokens = load_target_resolution_help()
+    features = features_from_help(sender, ctl, advertised=tokens)
+    assert features.target_resolution is True
+    assert features.target_volume is True
+    assert features.source_reporting is True
+    assert features.credential_relay is True
+    assert features.profile == "doubletake-0.5+source"
+    no_resolution_token = features_from_help(
+        sender, ctl, advertised=tokens - {"target-resolution"},
+    )
+    assert no_resolution_token.profile == "doubletake-0.5+source"
+    assert no_resolution_token.target_resolution is False
+    assert no_resolution_token.target_volume is True
+    assert no_resolution_token.credential_relay is True
+    assert no_resolution_token.source_reporting is True
+    assert no_resolution_token.source_reporting_complete is True
+    for removed in ({"target-volume"}, {"status-source"}, {"capabilities-v1"}):
+        reduced = features_from_help(sender, ctl, advertised=tokens - removed)
+        assert reduced.target_resolution is False
+        assert reduced.profile == "doubletake-unknown"
+    without_completeness = features_from_help(
+        sender, ctl, advertised=tokens - {"status-source-complete"},
+    )
+    assert without_completeness.target_resolution is True
+    assert without_completeness.target_volume is True
+    assert without_completeness.credential_relay is True
+    assert without_completeness.source_reporting is True
+
+
+def test_target_resolution_requires_exact_rows_and_own_scope():
+    sender, ctl, tokens = load_target_resolution_help()
+    for row, replacement in (
+        ("volume", "Set mirrored audio level for all streams"),
+        ("audio", "Close mirrored audio for all streams"),
+        ("disconnect", "Stop mirroring for all streams"),
+    ):
+        lines = ctl.splitlines()
+        original = next(line for line in lines if line.startswith(f"  {row} "))
+        changed = original.replace(
+            "all streams, or only the given IP", replacement,
+        )
+        assert changed != original
+        features = features_from_help(sender, ctl.replace(original, changed), advertised=tokens)
+        assert features.profile == "doubletake-unknown"
+        assert features.target_resolution is False
+    unknown = features_from_help(sender, ctl, advertised=tokens | {"unexpected"})
+    assert unknown.profile == "doubletake-unknown"
+    assert unknown.target_resolution is False
+    missing_base = features_from_help(sender, ctl, advertised=tokens - {"target-volume"})
+    assert missing_base.profile == "doubletake-unknown"
+    assert missing_base.target_resolution is False
+
+
+def test_target_resolution_keeps_historical_profile_recognition():
+    sender = (FIXTURES / "doubletake-0.5-source-help.txt").read_text()
+    ctl = (FIXTURES / "doubletake-ctl-0.5-help.txt").read_text()
+    old_tokens = frozenset({
+        "capabilities-v1", "status-source", "target-resolution",
+    })
+    features = features_from_help(sender, ctl, advertised=old_tokens)
+    assert features.profile == "doubletake-0.5+source"
+    assert features.target_volume is False
+    assert features.target_resolution is False
+
+
+def test_target_resolution_feature_rejects_nonboolean_gate():
+    sender, ctl, tokens = load_target_resolution_help()
+    with pytest.raises(TypeError, match="backend capability target_resolution must be a boolean"):
+        replace(features_from_help(sender, ctl, advertised=tokens), target_resolution=1)
+
+
+def _resolution_status_document() -> dict:
+    return json.loads((FIXTURES / "status-target-resolution-streaming.json").read_text())
+
+
+def test_status_video_dimensions_decode_as_independent_optional_pairs():
+    document = _resolution_status_document()
+    decoded = decode_status(document)
+
+    assert isinstance(decoded, StatusReply), decoded
+    assert decoded.streams[0].effective_size == Size(width=1000, height=562)
+    assert decoded.streams[0].video_size == Size(width=996, height=560)
+
+    for field, invalid in (
+        ("effective_width", 1001),
+        ("effective_height", "562"),
+        ("video_width", 995),
+        ("video_height", None),
+    ):
+        malformed = _resolution_status_document()
+        malformed["streams"][0][field] = invalid
+        decoded = decode_status(malformed)
+        assert isinstance(decoded, StatusReply), decoded
+        stream = decoded.streams[0]
+        if field.startswith("effective_"):
+            assert stream.effective_size is None
+            assert stream.video_size == Size(width=996, height=560)
+        else:
+            assert stream.effective_size == Size(width=1000, height=562)
+            assert stream.video_size is None
+
+    source_only = _resolution_status_document()
+    source_only["streams"][0].pop("video_width")
+    source_only["streams"][0].pop("video_height")
+    source_only["streams"][0]["source"] = {
+        "type": 1, "width": 1920, "height": 1080,
+        "x": 0, "y": 0, "has_position": True,
+    }
+    decoded = decode_status(source_only)
+    assert isinstance(decoded, StatusReply), decoded
+    assert decoded.streams[0].video_size is None
+
+
+def test_status_attempt_and_resolution_failures_are_typed():
+    document = _resolution_status_document()
+    document["resolution_failures"] = [{
+        "target": "192.0.2.20",
+        "attempt_id": "foreign-attempt",
+        "code": "resolution_unsupported",
+    }]
+
+    document["streams"][0].pop("attempt_id")
+    decoded = decode_status(document)
+    assert isinstance(decoded, StatusReply), decoded
+    assert decoded.streams[0].attempt_id is None
+    assert decoded.resolution_failures[0].attempt_id == "foreign-attempt"
+
+    for malformed in (
+        None, True, 1, 1.5, [], {}, "", "contains space", "-leading", "é", "A" * 129,
+    ):
+        candidate = _resolution_status_document()
+        candidate["streams"][0]["attempt_id"] = malformed
+        decoded = decode_status(candidate)
+        assert isinstance(decoded, StatusReply), decoded
+        assert decoded.streams[0].attempt_id is None
+
+    valid_wrong = _resolution_status_document()
+    valid_wrong["streams"][0]["attempt_id"] = "wrong-valid-attempt"
+    decoded = decode_status(valid_wrong)
+    assert isinstance(decoded, StatusReply), decoded
+    assert decoded.streams[0].attempt_id == "wrong-valid-attempt"
+
+    for malformed in (None, True, 1, "contains space", "-leading", "é", "A" * 129):
+        candidate = _resolution_status_document()
+        candidate["resolution_failures"] = [{
+            "target": "192.0.2.10", "attempt_id": malformed,
+            "code": "resolution_unsupported",
+        }]
+        rejected = decode_status(candidate)
+        assert isinstance(rejected, Err)
+        assert rejected.error.code is ErrorCode.dependency_incompatible
+
+    duplicate = _resolution_status_document()
+    duplicate["resolution_failures"] = [
+        {"target": "192.0.2.10", "attempt_id": "A", "code": "resolution_unsupported"},
+        {"target": "192.0.2.10", "attempt_id": "A", "code": "resolution_unsupported"},
+    ]
+    rejected = decode_status(duplicate)
+    assert isinstance(rejected, Err)
+    assert rejected.error.code is ErrorCode.dependency_incompatible
+
+
+def test_resolution_status_preserves_legacy_aggregate_projection():
+    document = _resolution_status_document()
+    document["streams"].append({
+        "device": "Other TV", "device_ip": "192.0.2.20", "state": "streaming",
+        "has_audio": True, "audio_muted": True, "attempt_id": "foreign-attempt",
+        "effective_width": 1280, "effective_height": 720,
+        "video_width": 1280, "video_height": 720,
+    })
+    document["resolution_failures"] = [{
+        "target": "192.0.2.30", "attempt_id": "failed-attempt",
+        "code": "resolution_unsupported",
+    }]
+
+    decoded = decode_status(document)
+
+    assert isinstance(decoded, StatusReply), decoded
+    assert decoded.state == "streaming"
+    assert decoded.device == "TV"
+    assert decoded.target == "192.0.2.10"
+    assert decoded.has_audio is False
+    assert decoded.audio_muted is False
+    assert decoded.streams[1].attempt_id == "foreign-attempt"
+    assert decoded.resolution_failures[0].target == "192.0.2.30"
+
+
+def test_attempt_disconnect_decoder_rejects_timeout_without_outcome():
+    value = {
+        "ok": True, "state": "streaming", "has_audio": False,
+        "audio_muted": False, "target": "192.0.2.10",
+        "attempt_id": "00000000-0000-4000-8000-000000000001",
+        "disconnect_outcome": "already_retired",
+    }
+    decoded = backend_contract.decode_disconnect(
+        value, target="192.0.2.10",
+        attempt_id="00000000-0000-4000-8000-000000000001",
+    )
+    assert isinstance(decoded, DisconnectReply), decoded
+    assert decoded.outcome == "already_retired"
+
+    rejected = backend_contract.decode_disconnect(
+        {
+            "ok": False, "state": "streaming", "has_audio": False,
+            "audio_muted": False, "target": "192.0.2.10",
+            "attempt_id": "00000000-0000-4000-8000-000000000001",
+            "code": "cleanup_timeout", "error": "cleanup_timeout",
+        },
+        target="192.0.2.10",
+        attempt_id="00000000-0000-4000-8000-000000000001",
+    )
+    assert isinstance(rejected, Err)
+    assert rejected.error.code is ErrorCode.dependency_incompatible
+
+
+def test_backend_stream_constructor_validates_even_video_size_without_tightening_size():
+    valid = BackendStream(
+        device="TV", target="192.0.2.10", state="streaming",
+        has_audio=False, audio_muted=False,
+        video_size=Size(width=2, height=16384),
+    )
+    assert valid.video_size == Size(width=2, height=16384)
+    assert Size(width=3, height=1079) == Size(width=3, height=1079)
+
+    for invalid in (
+        Size(width=1, height=2),
+        Size(width=3, height=1080),
+        Size(width=1920, height=1079),
+    ):
+        with pytest.raises(ValueError):
+            BackendStream(
+                device="TV", target="192.0.2.10", state="streaming",
+                has_audio=False, audio_muted=False, video_size=invalid,
+            )
+
+    with pytest.raises(TypeError):
+        BackendStream(
+            device="TV", target="192.0.2.10", state="streaming",
+            has_audio=False, audio_muted=False, video_size=object(),
+        )
+
+
+def test_resolution_failure_constructor_requires_exact_closed_code():
+    failure = backend_contract.ResolutionFailure(
+        target="192.0.2.10", attempt_id="00000000-0000-4000-8000-000000000001",
+        code="resolution_unsupported",
+    )
+    assert failure.code == "resolution_unsupported"
+
+    class ResolutionCode(str):
+        pass
+
+    with pytest.raises(TypeError):
+        backend_contract.ResolutionFailure(
+            target="192.0.2.10", attempt_id="00000000-0000-4000-8000-000000000001",
+            code=ResolutionCode("resolution_unsupported"),
+        )
+    with pytest.raises(ValueError):
+        backend_contract.ResolutionFailure(
+            target="192.0.2.10", attempt_id="00000000-0000-4000-8000-000000000001",
+            code="other",
+        )

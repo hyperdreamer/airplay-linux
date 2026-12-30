@@ -436,6 +436,28 @@ class MainWindow(QMainWindow):
         self._editor_stack.addWidget(self._resolution_page)
         layout.addWidget(self._editor_stack)
 
+        self._mirror_video_size_row = QWidget(pane)
+        self._mirror_video_size_row.setObjectName("mirrorVideoSizeRow")
+        mirror_video_size_layout = QHBoxLayout(self._mirror_video_size_row)
+        mirror_video_size_layout.setContentsMargins(0, 0, 0, 0)
+        mirror_video_size_caption = QLabel(
+            "Encoded Mirror size", self._mirror_video_size_row
+        )
+        mirror_video_size_caption.setObjectName("mirrorVideoSizeCaptionLabel")
+        self._mirror_video_size_label = QLabel(
+            "Unknown", self._mirror_video_size_row
+        )
+        self._mirror_video_size_label.setObjectName("mirrorVideoSizeLabel")
+        self._mirror_video_size_label.setAccessibleName("Encoded Mirror size")
+        self._mirror_video_size_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._mirror_video_size_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.NoTextInteraction
+        )
+        mirror_video_size_layout.addWidget(mirror_video_size_caption)
+        mirror_video_size_layout.addWidget(self._mirror_video_size_label, 1)
+        self._mirror_video_size_row.setVisible(False)
+        layout.addWidget(self._mirror_video_size_row)
+
         primary_row = QHBoxLayout()
         for action in (Action.start, Action.stop, Action.pair):
             self._buttons[action] = self._button(action, pane)
@@ -727,6 +749,7 @@ class MainWindow(QMainWindow):
         self._source.setEnabled(False)
         self._resolution.setEnabled(False)
         self._empty.setVisible(True)
+        self._mirror_video_size_row.setVisible(False)
         self._render_badges(())
         self._notice.clear()
         self._notice.setVisible(False)
@@ -817,6 +840,8 @@ class MainWindow(QMainWindow):
             else:
                 self._source_note.setText("Screen: chosen when capture starts")
         self._resolution.setEnabled(pane.resolution_enabled)
+        self._mirror_video_size_label.setText(pane.mirror_video_size_readout)
+        self._mirror_video_size_row.setVisible(mirror_mode)
 
     def _render_mute(self, pane: PaneState) -> None:
         with QSignalBlocker(self._mute):

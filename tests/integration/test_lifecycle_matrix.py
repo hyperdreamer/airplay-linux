@@ -19,12 +19,12 @@ from airplay_linux.diagnostics.activity import ActivityLog
 from airplay_linux.domain.messages import (
     Cancel, ChangeResolution, ChooseResolution, ConfirmSwitch, DisplayEvent,
     EmptyPayload, KeepCleanup, ModePayload, Pair, RecreateAccepted, Retry,
-    RetryCleanup, Start, Stop, TransportEvent, TransportEventKind,
+    RetryCleanup, Start, StartVideoOnly, Stop, TransportEvent, TransportEventKind,
 )
 from airplay_linux.domain.operations import InstanceId, StreamHandle
 from airplay_linux.domain.records import DaemonRecord
 from airplay_linux.domain.resources import (
-    AudioPolicy, AudioState, DisplayState, Err, ErrorCode, Mode, Ok,
+    AudioPolicy, AudioState, DisplayState, Err, ErrorCode, MirrorVideoPolicy, Mode, Ok,
     ResolutionDecision, ResolutionEvidence, SessionPhase, Size, StartRequest,
     TransportState, TrustState,
 )
@@ -64,8 +64,14 @@ class AcceptanceTransport(FakeTransport):
         self.streams[handle.lease_id] = handle
         return handle
 
-    async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
-        result = await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
+    async def start_stream(
+        self, destination, source, audio, operation, *, initial_volume=None,
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+    ):
+        result = await super().start_stream(
+            destination, source, audio, operation, initial_volume=initial_volume,
+            mirror_video_policy=mirror_video_policy,
+        )
         if isinstance(result, Ok) and self.ready:
             self.emit(TransportEvent(
                 kind=TransportEventKind.ready, receiver_id=destination.receiver_id,
@@ -181,7 +187,14 @@ def daemon_record(number):
 async def app_factory(tmp_path):
     applications = []
 
-    async def build(*, transport=None, configure=None, start=True, directory=None):
+    async def build(
+        *,
+        transport=None,
+        configure=None,
+        start=True,
+        directory=None,
+        mirror_video_policy=MirrorVideoPolicy(),
+    ):
         rig = SessionRig()
         # SessionRig supplies ports, never a second active authority.
         for subscription in rig.manager._subscriptions:
@@ -198,7 +211,8 @@ async def app_factory(tmp_path):
                 adapter.journal = rig.journal
         root = directory or tmp_path / str(len(applications))
         built = await build_runtime(RuntimeConfig(state_root=root / "state",
-                                                  runtime_root=root / "runtime", live=False),
+                                                  runtime_root=root / "runtime", live=False,
+                                                  mirror_video_policy=mirror_video_policy),
                                     {"deps": rig.deps})
         assert isinstance(built, Ok), built
         app = Application(built.value, rig)
@@ -498,6 +512,85 @@ async def delayed_switch(app, before):
         if not stop.resolved:
             stop.resolve(Err(error=diagnostic(ErrorCode.cleanup_timeout)))
         await app.settle()
+
+
+async def test_mirror_policy_survives_composed_lifecycle_continuations(app_factory):
+    policy = MirrorVideoPolicy(max_size=HD)
+    expected = {"max_size": {"width": 1920, "height": 1080}}
+
+    class SizedTransport(AcceptanceTransport):
+        def _new_handle(self, destination, operation):
+            handle = replace(super()._new_handle(destination, operation), video_size=SMALL)
+            self.streams[handle.lease_id] = handle
+            return handle
+
+    def configure(rig):
+        rig.audio.queue_result("check", Err(error=diagnostic(ErrorCode.audio_denied)))
+
+    app = await app_factory(
+        transport=SizedTransport(),
+        configure=configure,
+        mirror_video_policy=policy,
+    )
+    pending = await app.start(Mode.MIRROR, audio=True)
+    assert pending.phase is SessionPhase.AudioDecisionRequired
+    assert len(app.journal.calls("audio_probe.check")) == 1
+    await app.send(StartVideoOnly(receiver_id=pending.receiver_id))
+    first = app.state()
+    assert first.mirror_video_size == SMALL
+    assert app.runtime.deps.mirror_video_policy is policy
+
+    app.transport.emit(event(app, TransportEventKind.network_lost))
+    await app.settle()
+    assert app.state().mirror_video_size is None
+    await app.retry_tick()
+    assert app.state().mirror_video_size == SMALL
+    await app.send(Retry(receiver_id=first.receiver_id))
+    assert app.state().mirror_video_size == SMALL
+    app.discovery.add_target(target(endpoint_generation=2))
+    await app.settle()
+    assert app.state().mirror_video_size is None
+    await app.retry_tick()
+    assert app.state().stream.endpoint_generation == 2
+    replacement = daemon_record(90)
+
+    async def restart():
+        app.transport.streams.clear()
+        app.transport.daemon_instance_uuid = replacement.instance_uuid
+        return Ok(value=replacement)
+
+    object.__setattr__(app.runtime.deps, "restart_daemon", restart)
+    app.transport.emit(event(app, TransportEventKind.daemon_exit))
+    await app.settle()
+    assert app.state().mirror_video_size == SMALL
+    assert app.state().stream.daemon_instance_uuid == replacement.instance_uuid
+    await app.send(ConfirmSwitch(
+        receiver_id=first.receiver_id, confirmed=True,
+        request=request(Mode.VIRTUAL, destination=target(endpoint_generation=2)),
+    ))
+    virtual = app.state()
+    assert virtual.transport is TransportState.Streaming
+    assert virtual.mirror_video_size is None
+    assert virtual.observed_resolution == HD
+    await app.send(ChangeResolution(receiver_id=first.receiver_id, decision=decision(
+        target(endpoint_generation=2), SMALL,
+    )))
+    assert app.state().mirror_video_size is None
+    assert app.state().observed_resolution == SMALL
+    await app.send(ConfirmSwitch(
+        receiver_id=first.receiver_id,
+        confirmed=True,
+        request=request(Mode.MIRROR, destination=target(endpoint_generation=2)),
+    ))
+    assert app.state().mirror_video_size == SMALL
+
+    calls = app.journal.calls("transport.start_stream")
+    assert [call["mirror_video_policy"] for call in calls] == [
+        expected, expected, expected, expected, expected,
+        {"max_size": None}, {"max_size": None}, expected,
+    ]
+    assert len({call["context"]["operation_id"] for call in calls}) == len(calls)
+    assert len({call["context"]["transport_lease_id"] for call in calls}) == len(calls)
 
 
 async def test_stop_empty_receiver_is_idempotent(app_factory):

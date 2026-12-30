@@ -13,8 +13,21 @@ from airplay_linux.domain.messages import (
 from airplay_linux.domain.operations import SensitiveText
 from airplay_linux.domain.records import SavedReceiver
 from airplay_linux.domain.resources import (
-    AudioState, DisplayState, Err, ErrorCode, Mode, Ok, ReceiverCapabilities, SessionPhase,
-    StartRequest, TransportState, TrustState, VolumeLevel,
+    AudioPolicy,
+    AudioState,
+    DisplayState,
+    Err,
+    ErrorCode,
+    MirrorVideoPolicy,
+    Mode,
+    Ok,
+    ReceiverCapabilities,
+    SessionPhase,
+    Size,
+    StartRequest,
+    TransportState,
+    TrustState,
+    VolumeLevel,
 )
 from airplay_linux.session.engine import Route, SessionManager
 from airplay_linux.session.testing import SessionRig
@@ -36,6 +49,68 @@ async def start_virtual(rig, destination=None, size=HD, *, volume: VolumeLevel |
     ))
     await settle(rig)
     return rig.manager.snapshot(destination.receiver_id)
+
+
+@pytest.mark.asyncio
+async def test_virtual_acquisitions_always_use_auto_mirror_policy():
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+
+    def capped_rig():
+        rig = SessionRig()
+        for subscription in rig.manager._subscriptions:
+            subscription.close()
+        rig.deps = replace(rig.deps, mirror_video_policy=policy)
+        rig.manager = SessionManager(rig.deps, virtual_handlers(rig.deps))
+        return rig
+
+    rig = capped_rig()
+    before = await start_virtual(rig)
+    first = rig.transport.journal.calls("transport.start_stream")[-1]
+    assert first["mirror_video_policy"] == {"max_size": None}
+    rig.transport.emit(stream_event(rig, TransportEventKind.failed))
+    await settle(rig)
+    await rig.manager.dispatch(Retry(receiver_id=before.receiver_id))
+    await settle(rig)
+    retry = rig.transport.journal.calls("transport.start_stream")[-1]
+    assert retry["mirror_video_policy"] == {"max_size": None}
+    assert retry["context"]["operation_id"] != first["context"]["operation_id"]
+    assert retry["context"]["transport_lease_id"] != first["context"]["transport_lease_id"]
+
+    rig = capped_rig()
+    destination = target()
+    source = physical()
+    rig.discovery.add_target(destination)
+    rig.capture.add_physical(source)
+    await rig.manager.dispatch(Start(
+        receiver_id=destination.receiver_id,
+        request=StartRequest(
+            mode=Mode.MIRROR, source=source, audio=AudioPolicy(enabled=False),
+        ),
+    ))
+    await settle(rig)
+    mirror_call = rig.transport.journal.calls("transport.start_stream")[-1]
+    assert mirror_call["mirror_video_policy"] == {
+        "max_size": {"width": 1920, "height": 1080},
+    }
+    await rig.manager.dispatch(ConfirmSwitch(
+        receiver_id=destination.receiver_id, confirmed=True,
+        request=StartRequest(mode=Mode.VIRTUAL, resolution=decision(destination)),
+    ))
+    await settle(rig)
+    switched = rig.transport.journal.calls("transport.start_stream")[-1]
+    assert switched["mirror_video_policy"] == {"max_size": None}
+
+    rig = capped_rig()
+    await start_virtual(rig)
+    await rig.manager.dispatch(ChangeResolution(
+        receiver_id=target().receiver_id, decision=decision(size=SMALL),
+    ))
+    await settle(rig)
+    reconfigured = rig.transport.journal.calls("transport.start_stream")
+    assert len(reconfigured) == 2
+    assert [call["mirror_video_policy"] for call in reconfigured] == [
+        {"max_size": None}, {"max_size": None},
+    ]
 
 
 def display_event(owned, kind="helper_exit", destination=None, **changes):
@@ -625,9 +700,13 @@ async def test_cancel_releases_late_successes_before_reporting_available(stage):
             return result
 
     class HeldTransport(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             result = await super().start_stream(
                 destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
             )
             if stage == "stream":
                 await gate.wait()
@@ -654,9 +733,13 @@ async def test_pairing_while_connecting_keeps_output_and_retries_after_original_
     gate = Deferred()
 
     class ConnectingPair(ContextTransport):
-        async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
+        async def start_stream(
+            self, destination, source, audio, operation, *, initial_volume=None,
+            mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+        ):
             result = await super().start_stream(
                 destination, source, audio, operation, initial_volume=initial_volume,
+                mirror_video_policy=mirror_video_policy,
             )
             if not getattr(self, "asked", False):
                 self.asked = True

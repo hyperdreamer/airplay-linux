@@ -17,7 +17,10 @@ from airplay_linux.domain.messages import (
 from airplay_linux.domain.operations import (
     InstanceId, LeaseId, SensitiveText, StreamHandle,
 )
-from airplay_linux.backend.contract import BackendStream, StatusReply
+from airplay_linux.backend.contract import (
+    BackendFeatures, BackendStream, DisconnectReply, ResolutionFailure, StatusReply,
+)
+from airplay_linux.backend.control import BackendOperation
 from airplay_linux.domain.records import DaemonRecord, LaunchReceipt
 from airplay_linux.domain.operations import ProcessIdentity
 from airplay_linux.domain.relay import CredentialRequest, NoReply, RelayStartOptions, Submitted
@@ -26,8 +29,8 @@ from airplay_linux.storage import AtomicFiles
 from airplay_linux.storage.repositories import JsonCredentialRecoveryMarkerStore
 
 from airplay_linux.domain.resources import (
-    AudioPolicy, AudioState, DisplayState, Err, ErrorCode, IntentStage, Mode,
-    Ok, SessionPhase, StartRequest, TransportState, TrustState,
+    AudioPolicy, AudioState, DisplayState, Err, ErrorCode, IntentStage, MirrorVideoPolicy, Mode,
+    Ok, SessionPhase, Size, StartRequest, TransportState, TrustState,
 )
 from airplay_linux.session.engine import Route
 from virtual_scenarios import settle as settle_resources
@@ -35,6 +38,7 @@ from airplay_linux.session.mirror import build_lifecycle_handlers
 from airplay_linux.session.testing import SessionRig
 from airplay_linux.testing.adapters import Deferred
 from airplay_linux.testing.builders import context, physical, target, virtual_handle
+from airplay_linux.transport.doubletake import CONNECT_STREAMING_TIMEOUT, SOURCE_POLL_INTERVAL
 
 
 async def online_rig(factory=build_lifecycle_handlers):
@@ -690,14 +694,24 @@ async def test_credential_stop_after_completed_reply_uses_current_marker_generat
 class CredentialControl:
     """Two target rows, complete replies, and a held credential child."""
 
-    def __init__(self, registry, clock):
+    def __init__(self, registry, clock, *, profile_features: BackendFeatures):
         self.registry, self.clock = registry, clock
+        self.profile_features = profile_features
         self.state = "pin_required"
         self.reply = Deferred()
         self.submission_context = None
         self.disconnects = []
         self.other = target("other", address="192.0.2.99")
         self.no_spawn = False
+        self.uncertain = False
+        self.current_status: StatusReply | None = None
+        self.status_reads = 0
+        self.attempt_id = None
+        self.destination = target()
+
+    def set_status(self, status: StatusReply) -> None:
+        assert type(status) is StatusReply
+        self.current_status = status
 
     async def handshake(self, owner_token, instance_uuid):
         from airplay_linux.backend.control import Handshake
@@ -708,31 +722,48 @@ class CredentialControl:
 
     async def request(self, operation, destination, payload, operation_context, *, dispatch_fence=None):
         from airplay_linux.backend.contract import AckReply
-        from airplay_linux.backend.control import BackendOperation
         if dispatch_fence is not None:
             checked = dispatch_fence()
             if isinstance(checked, Err):
                 return checked
         if operation is BackendOperation.connect:
-            return Ok(value=AckReply(operation="connect", target=destination.canonical_host, state="pin_required"))
+            if payload.max_resolution is not None and not self.profile_features.target_resolution:
+                return Err(error=diagnostic(ErrorCode.unsupported_operation))
+            self.destination = destination
+            self.attempt_id = payload.attempt_id
+            self.state = "pin_required"
+            self.current_status = None
+            return Ok(value=AckReply(
+                operation="connect", target=destination.canonical_host, state="pin_required",
+            ))
         if operation is BackendOperation.disconnect:
             self.disconnects.append(destination.canonical_host)
-            self.state = None
-            return Ok(value=AckReply(operation="disconnect", target=destination.canonical_host, state="pin_required"))
+            self.state, self.current_status = None, None
+            if getattr(payload, "attempt_id", None) is not None:
+                return Ok(value=DisconnectReply(
+                    target=destination.canonical_host, attempt_id=payload.attempt_id,
+                    outcome="active_stopped",
+                ))
+            return Ok(value=AckReply(operation="disconnect", target=destination.canonical_host))
         assert operation is BackendOperation.status
-        rows = (BackendStream(
+        self.status_reads += 1
+        if self.current_status is not None:
+            return Ok(value=self.current_status)
+        other = BackendStream(
             device="Other receiver", target=self.other.canonical_host, state="pin_required",
             credential_kind="pin", has_audio=False, audio_muted=False,
-        ),)
+        )
+        rows = (other,)
         if self.state is not None:
             rows += (BackendStream(
-                device="Receiver", target=target().canonical_host, state=self.state,
+                device="Receiver", target=self.destination.canonical_host, state=self.state,
                 credential_kind="pin" if self.state == "pin_required" else None,
-                has_audio=False, audio_muted=False,
+                has_audio=False, audio_muted=False, attempt_id=self.attempt_id,
             ),)
         return Ok(value=StatusReply(
-            state="pin_required", device=None, target=None, has_audio=False, audio_muted=False,
-            needs_credential=True, credential_kind="pin", streams=rows,
+            state="pin_required", device=other.device, target=other.target,
+            has_audio=False, audio_muted=False, needs_credential=True,
+            credential_kind="pin", streams=rows,
         ))
 
     async def submit_credential(self, destination, payload, operation, *, dispatch_fence):
@@ -745,6 +776,11 @@ class CredentialControl:
             return CredentialDispatchFailure(
                 dispatch_state="no_spawn", refusal="stale", error=diagnostic(ErrorCode.stale_event),
             )
+        if self.uncertain:
+            return CredentialDispatchFailure(
+                dispatch_state="uncertain", reason="command_timeout",
+                error=diagnostic(ErrorCode.cleanup_timeout),
+            )
         self.state = "connecting"
         return CredentialSubmissionReply(reply_at=self.clock.now(), accepted=True)
 
@@ -752,7 +788,7 @@ class CredentialControl:
         pass
 
 
-async def real_credential_rig(tmp_path):
+async def real_credential_rig(tmp_path, *, policy: MirrorVideoPolicy = MirrorVideoPolicy()):
     from airplay_linux.backend.control import ApplicationContractProfile
     from airplay_linux.session.engine import SessionManager
     from airplay_linux.transport.doubletake import DoubleTakeTransport
@@ -764,15 +800,17 @@ async def real_credential_rig(tmp_path):
     )
     assert isinstance(await coordinator.load_before_startup(), Ok)
     coordinator._startup_completed()
-    control = CredentialControl(registry, rig.clock)
-    features = replace(ApplicationContractProfile(socket_path=registry.record.socket_path).features,
-                       credential_relay=True, target_volume=True)
+    features = replace(
+        ApplicationContractProfile(socket_path=registry.record.socket_path).features,
+        credential_relay=True, target_volume=True, target_resolution=True,
+    )
+    control = CredentialControl(registry, rig.clock, profile_features=features)
     transport = DoubleTakeTransport(
         lambda record: control, registry, rig.capture, rig.pairing, rig.receivers,
         rig.fences, features, rig.clock, rig.scheduler, rig.ids,
         recovery_guard=coordinator.start_dispatch_fence,
     )
-    deps = replace(rig.deps, transport=transport, credential_recovery=coordinator)
+    deps = replace(rig.deps, transport=transport, credential_recovery=coordinator, mirror_video_policy=policy)
     rig.manager = SessionManager(deps, build_lifecycle_handlers(deps))
     rig.deps, rig.transport = deps, transport
     destination = target()
@@ -784,6 +822,26 @@ async def real_credential_rig(tmp_path):
     ))
     await settle_resources(rig)
     return SimpleNamespace(rig=rig, destination=destination, control=control, coordinator=coordinator)
+
+
+async def advance_credential_observation(rig):
+    rig.scheduler.advance(SOURCE_POLL_INTERVAL)
+    await settle_resources(rig)
+
+
+def status_for_streaming(destination, *, attempt_id, video_width, video_height):
+    video_size = None
+    if video_width is not None and video_height is not None:
+        video_size = Size(width=video_width, height=video_height)
+    row = BackendStream(
+        device="Receiver", target=destination.canonical_host, state="streaming",
+        has_audio=False, audio_muted=False, attempt_id=attempt_id, video_size=video_size,
+    )
+    return StatusReply(
+        state="streaming", device="Receiver", target=destination.canonical_host,
+        has_audio=False, audio_muted=False, needs_credential=False,
+        credential_kind=None, streams=(row,),
+    )
 
 
 @pytest.mark.asyncio
@@ -1695,6 +1753,488 @@ async def test_stop_handoffs_after_transport_no_spawn_before_actor_completion(tm
     assert not manager.snapshot(receiver_id).cleanup_pending
     assert h.coordinator.markers[0].retirement.kind == "no_spawn"
     assert_credential_private(h, secret)
+
+
+@pytest.mark.asyncio
+async def test_capped_credential_connected_waits_for_verified_ready(tmp_path):
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    state = h.rig.manager.snapshot(h.destination.receiver_id)
+    prompt = state.credential_prompt
+    assert prompt is not None and state.stream is None
+    attempt_id = str(state.operation_id)
+    h.control.set_status(status_for_streaming(
+        h.destination, attempt_id=attempt_id, video_width=None, video_height=None,
+    ))
+    submit = asyncio.create_task(h.rig.manager.dispatch(SubmitCredential(
+        receiver_id=h.destination.receiver_id, challenge_id=prompt.challenge.challenge_id,
+        value=SensitiveText("credential-ready-canary"),
+    )))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    pending = h.rig.manager.snapshot(h.destination.receiver_id)
+    assert pending.credential_prompt.report is None
+    assert pending.stream is None
+    assert h.coordinator.markers[0].state == "retired"
+    reads = h.control.status_reads
+    h.control.set_status(status_for_streaming(
+        h.destination, attempt_id=attempt_id, video_width=1280, video_height=720,
+    ))
+    await advance_credential_observation(h.rig)
+    state = h.rig.manager.snapshot(h.destination.receiver_id)
+    assert h.control.status_reads > reads
+    assert state.credential_prompt.report == "connected"
+    assert state.stream.video_size == Size(width=1280, height=720)
+    assert state.mirror_video_size == Size(width=1280, height=720)
+    assert (await submit).accepted
+
+
+@pytest.mark.asyncio
+async def test_capped_credential_oversize_attempt_allows_a_later_success(tmp_path):
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    manager = h.rig.manager
+    initial = manager.snapshot(h.destination.receiver_id)
+    first_attempt = str(initial.operation_id)
+    h.control.set_status(status_for_streaming(
+        h.destination, attempt_id=first_attempt, video_width=2048, video_height=1200,
+    ))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=initial.receiver_id,
+        challenge_id=initial.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("oversize-terminal-attempt"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    await advance_credential_observation(h.rig)
+
+    refused = manager.snapshot(initial.receiver_id)
+    assert refused.last_error.code is ErrorCode.unsupported_mode
+    assert refused.stream is None and refused.mirror_video_size is None
+    assert refused.next_retry_at is None
+    assert h.coordinator.markers[0].state == "retired"
+
+    destination_b = target("b", address="192.0.2.20")
+    h.rig.discovery.add_target(destination_b)
+    h.control.current_status = None
+    h.control.reply = Deferred()
+    await manager.dispatch(Start(
+        receiver_id=destination_b.receiver_id,
+        request=StartRequest(
+            mode=Mode.MIRROR,
+            source=physical(),
+            audio=AudioPolicy(enabled=False),
+        ),
+    ))
+    await settle_resources(h.rig)
+    next_attempt = manager.snapshot(destination_b.receiver_id)
+    assert next_attempt.credential_prompt is not None
+    assert next_attempt.operation_id != initial.operation_id
+    h.control.set_status(status_for_streaming(
+        destination_b,
+        attempt_id=str(next_attempt.operation_id),
+        video_width=1280,
+        video_height=720,
+    ))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=next_attempt.receiver_id,
+        challenge_id=next_attempt.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("later-valid-attempt"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    await advance_credential_observation(h.rig)
+
+    succeeded = manager.snapshot(destination_b.receiver_id)
+    assert succeeded.credential_prompt.report == "connected"
+    assert succeeded.mirror_video_size == Size(width=1280, height=720)
+    assert succeeded.stream.start_operation_id == next_attempt.operation_id
+    assert h.control.attempt_id == str(next_attempt.operation_id)
+    await manager.dispatch(Stop(receiver_id=destination_b.receiver_id))
+    await settle_resources(h.rig)
+
+
+@pytest.mark.asyncio
+async def test_capped_resolution_refusal_suppresses_queued_credential_success(tmp_path):
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    manager = h.rig.manager
+    state = manager.snapshot(h.destination.receiver_id)
+    original_id = state.operation_id
+    marker_gate = Deferred()
+    retire = h.coordinator._store.retire_after_reply
+
+    async def held_retirement(*args):
+        await marker_gate.wait()
+        return await retire(*args)
+
+    h.coordinator._store.retire_after_reply = held_retirement
+    h.control.set_status(status_for_streaming(
+        h.destination, attempt_id=str(original_id), video_width=None, video_height=None,
+    ))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=state.receiver_id, challenge_id=state.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("refusal-before-retirement"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    assert any(run.transition_pending for run in manager.context(state.receiver_id)._credential_runs.values())
+    acknowledgements = []
+    request = h.control.request
+
+    async def record_disconnect(operation, destination, payload, operation_context, *, dispatch_fence=None):
+        if operation is BackendOperation.disconnect:
+            acknowledgements.append(payload)
+        return await request(
+            operation, destination, payload, operation_context, dispatch_fence=dispatch_fence,
+        )
+
+    h.control.request = record_disconnect
+    h.control.set_status(replace(h.control.current_status, streams=(), resolution_failures=(ResolutionFailure(
+        target=h.destination.canonical_host, attempt_id=str(original_id), code="resolution_unsupported",
+    ),)))
+    states = []
+    manager.subscribe(states.append)
+    await advance_credential_observation(h.rig)
+    marker_gate.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    failed = manager.snapshot(state.receiver_id)
+    assert failed.last_error.code is ErrorCode.unsupported_mode
+    assert failed.next_retry_at is None
+    assert failed.stream is None and failed.mirror_video_size is None
+    assert all(item.credential_prompt is None or item.credential_prompt.report != "connected" for item in states)
+    assert len(acknowledgements) == 1
+    assert acknowledgements[0].attempt_id == str(original_id)
+    assert acknowledgements[0].resolution_failure_ack
+    assert h.coordinator.markers[0].state == "retired"
+    h.rig.scheduler.advance(60.0)
+    await settle_resources(h.rig)
+    assert h.control.attempt_id == str(original_id)
+    assert h.control.disconnects == [h.destination.canonical_host]
+
+
+@pytest.mark.asyncio
+async def test_capped_credential_report_expires_at_original_deadline(tmp_path):
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    manager = h.rig.manager
+    state = manager.snapshot(h.destination.receiver_id)
+    held = []
+    emit = h.rig.transport._emit
+
+    def hold_ready(stream, kind, payload=None, context=None):
+        if kind is TransportEventKind.ready:
+            held.append((stream, kind, payload, context))
+        else:
+            emit(stream, kind, payload, context)
+
+    h.rig.transport._emit = hold_ready
+    h.control.set_status(status_for_streaming(
+        h.destination, attempt_id=str(state.operation_id), video_width=1280, video_height=720,
+    ))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=state.receiver_id, challenge_id=state.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("original-report-deadline"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    await advance_credential_observation(h.rig)
+    assert len(held) == 1
+    ctx = manager.context(state.receiver_id)
+    run = next(iter(ctx._credential_runs.values()))
+    assert run.retired
+    assert manager.snapshot(state.receiver_id).credential_prompt.report is None
+    h.rig.scheduler.advance(run.reply.reply_at + CONNECT_STREAMING_TIMEOUT - h.rig.clock.now())
+    await settle_resources(h.rig)
+    expired = manager.snapshot(state.receiver_id)
+    assert expired.credential_prompt.report == "not_observed_streaming"
+    assert run.report_expired and run.streaming_observed_at is None and run.verified_ready is None
+    assert run.report_timer is None and not ctx._mirror_ready_by_lease
+    emit(*held[0])
+    await settle_resources(h.rig)
+    assert manager.snapshot(state.receiver_id).credential_prompt.report == "not_observed_streaming"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["marker-first", "ready-first", "result-first", "ready-before-status"])
+async def test_capped_credential_ready_and_marker_settlement_commute(tmp_path, order):
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    manager = h.rig.manager
+    state = manager.snapshot(h.destination.receiver_id)
+    marker_gate = Deferred()
+    retire = h.coordinator._store.retire_after_reply
+    held_ready = []
+    emit = h.rig.transport._emit
+
+    async def held_retirement(*args):
+        await marker_gate.wait()
+        return await retire(*args)
+
+    def hold_ready(stream, kind, payload=None, context=None):
+        if kind is TransportEventKind.ready:
+            held_ready.append((stream, kind, payload, context))
+        else:
+            emit(stream, kind, payload, context)
+
+    if order == "ready-first":
+        h.coordinator._store.retire_after_reply = held_retirement
+    if order == "result-first":
+        h.rig.transport._emit = hold_ready
+    if order == "ready-before-status":
+        status_gate = Deferred()
+        read_status = h.rig.transport.read_credential_status
+
+        async def held_status(*args):
+            await status_gate.wait()
+            return await read_status(*args)
+
+        h.rig.transport.read_credential_status = held_status
+    h.control.set_status(status_for_streaming(
+        h.destination, attempt_id=str(state.operation_id),
+        video_width=None if order == "marker-first" else 1280,
+        video_height=None if order == "marker-first" else 720,
+    ))
+    reports = []
+    manager.subscribe(lambda item: reports.append(item.credential_prompt.report if item.credential_prompt else None))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=state.receiver_id, challenge_id=state.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("readiness-permutation"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    await advance_credential_observation(h.rig)
+    assert manager.snapshot(state.receiver_id).credential_prompt.report is None
+    if order == "marker-first":
+        assert h.coordinator.markers[0].state == "retired"
+        h.control.set_status(status_for_streaming(
+            h.destination, attempt_id=str(state.operation_id), video_width=1280, video_height=720,
+        ))
+        await advance_credential_observation(h.rig)
+    elif order == "ready-first":
+        assert manager.snapshot(state.receiver_id).stream is not None
+        marker_gate.resolve(Ok(value=None))
+    elif order == "result-first":
+        assert manager.snapshot(state.receiver_id).stream is not None
+        assert len(held_ready) == 1
+        emit(*held_ready[0])
+    else:
+        assert manager.snapshot(state.receiver_id).stream is not None
+        status_gate.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    current = manager.snapshot(state.receiver_id)
+    assert current.credential_prompt.report == "connected"
+    assert current.mirror_video_size == Size(width=1280, height=720)
+    ctx = manager.context(state.receiver_id)
+    run = next(iter(ctx._credential_runs.values()))
+    assert run.verified_ready == current.stream
+    assert run.report_timer is None
+    report = current.credential_prompt
+    emit(h.rig.transport._streams[current.transport_lease_id], TransportEventKind.ready)
+    await settle_resources(h.rig)
+    assert manager.snapshot(state.receiver_id).credential_prompt == report
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uncertain", [False, True], ids=["complete-reply", "uncertain-reply"])
+async def test_capped_credential_cleanup_keeps_marker_authority_independent(tmp_path, uncertain):
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    manager = h.rig.manager
+    state = manager.snapshot(h.destination.receiver_id)
+    if uncertain:
+        h.control.uncertain = True
+    else:
+        h.control.set_status(status_for_streaming(
+            h.destination, attempt_id=str(state.operation_id), video_width=None, video_height=None,
+        ))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=state.receiver_id, challenge_id=state.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("independent-marker-authority"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    expected = "release_pending" if uncertain else "retired"
+    assert h.coordinator.markers[0].state == expected
+    if uncertain:
+        assert manager.snapshot(state.receiver_id).credential_prompt.report == "outcome_unknown"
+    await manager.dispatch(Stop(receiver_id=state.receiver_id))
+    await settle_resources(h.rig)
+    stopped = manager.snapshot(state.receiver_id)
+    assert not stopped.cleanup_pending and stopped.stream is None
+    assert stopped.credential_prompt is None and stopped.mirror_video_size is None
+    ctx = manager.context(state.receiver_id)
+    assert not ctx._mirror_ready_by_lease
+    assert all(run.report_timer is None for run in ctx._credential_runs.values())
+    assert h.coordinator.markers[0].state == expected
+    allowed = h.coordinator.require_start_allowed(h.destination, UUID(int=999))
+    assert isinstance(allowed, Err if uncertain else Ok)
+    assert h.control.disconnects == [h.destination.canonical_host]
+
+
+@pytest.mark.asyncio
+async def test_capped_credential_ready_rejects_wrong_target_owner(tmp_path):
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    state = h.rig.manager.snapshot(h.destination.receiver_id)
+    h.control.set_status(status_for_streaming(
+        h.control.other, attempt_id=str(state.operation_id), video_width=1280, video_height=720,
+    ))
+    await h.rig.manager.dispatch(SubmitCredential(
+        receiver_id=state.receiver_id, challenge_id=state.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("wrong-target-readiness"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    await advance_credential_observation(h.rig)
+    current = h.rig.manager.snapshot(state.receiver_id)
+    assert current.stream is None
+    assert current.credential_prompt.report != "connected"
+    assert current.mirror_video_size is None
+    assert not h.rig.manager.context(state.receiver_id)._mirror_ready_by_lease
+    await h.rig.manager.dispatch(Stop(receiver_id=state.receiver_id))
+    await settle_resources(h.rig)
+
+
+@pytest.mark.asyncio
+async def test_capped_credential_ready_rejects_same_target_wrong_attempt_observation(tmp_path):
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    manager = h.rig.manager
+    initial = manager.snapshot(h.destination.receiver_id)
+    attempt_id = str(initial.operation_id)
+    wrong_attempt_id = str(UUID(int=999))
+    h.control.set_status(status_for_streaming(
+        h.destination, attempt_id=attempt_id, video_width=1280, video_height=720,
+    ))
+
+    observer_gate = Deferred()
+    observer_started = asyncio.Event()
+    wrong_attempt_status = status_for_streaming(
+        h.destination, attempt_id=wrong_attempt_id, video_width=1280, video_height=720,
+    )
+
+    async def read_wrong_attempt_status(destination, context):
+        assert destination.canonical_host == h.destination.canonical_host
+        observer_started.set()
+        await observer_gate.wait()
+        return Ok(value=wrong_attempt_status)
+
+    h.rig.transport.read_credential_status = read_wrong_attempt_status
+    reports = []
+    manager.subscribe(lambda state: reports.append(
+        state.credential_prompt.report if state.credential_prompt is not None else None
+    ))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=initial.receiver_id,
+        challenge_id=initial.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("same-target-wrong-attempt"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    assert observer_started.is_set()
+
+    await advance_credential_observation(h.rig)
+    ready_state = manager.snapshot(initial.receiver_id)
+    assert ready_state.stream is not None
+    assert ready_state.stream.start_operation_id == initial.operation_id
+    ready_context = manager.context(initial.receiver_id)
+    ready_handle = ready_context._mirror_ready_by_lease[ready_state.transport_lease_id]
+    assert ready_handle == ready_state.stream
+    assert h.rig.transport._streams[ready_state.transport_lease_id].attempt_id == attempt_id
+    assert h.coordinator.markers[0].state == "watching"
+    assert wrong_attempt_status.streams[0].target == h.destination.canonical_host
+    assert wrong_attempt_status.streams[0].attempt_id == wrong_attempt_id
+    assert wrong_attempt_id != attempt_id
+
+    observer_gate.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    current = manager.snapshot(initial.receiver_id)
+    assert current.credential_prompt.report != "connected"
+    assert "connected" not in reports
+    assert h.coordinator.markers[0].state == "retired"
+    assert current.stream == ready_handle
+    assert ready_context._mirror_ready_by_lease[current.transport_lease_id] == ready_handle
+
+    await manager.dispatch(Stop(receiver_id=initial.receiver_id))
+    await settle_resources(h.rig)
+
+
+async def assert_capped_ready_owner_fenced(tmp_path, component):
+    from airplay_linux.domain.messages import EmptyPayload
+    h = await real_credential_rig(
+        tmp_path, policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
+    )
+    manager = h.rig.manager
+    state = manager.snapshot(h.destination.receiver_id)
+    emit = h.rig.transport._emit
+    correct = []
+
+    def corrupt_ready(stream, kind, payload=None, context=None):
+        if kind is not TransportEventKind.ready:
+            return emit(stream, kind, payload, context)
+        correct.append((stream, kind, payload, context))
+        event = TransportEvent(
+            kind=kind, receiver_id=state.receiver_id, stream=stream.handle,
+            endpoint_fingerprint=h.destination.endpoint_fingerprint,
+            endpoint_generation=h.destination.endpoint_generation,
+            daemon_instance_uuid=stream.handle.daemon_instance_uuid,
+            context=stream.context, payload=EmptyPayload(),
+        )
+        if component == "daemon":
+            event = replace(event, daemon_instance_uuid=InstanceId(UUID(int=999)))
+        elif component == "endpoint":
+            event = replace(event, context=replace(event.context, endpoint_generation=2))
+        else:
+            event = replace(event, context=replace(event.context, trust_generation=state.trust_generation + 1))
+        for callback in tuple(h.rig.transport._callbacks):
+            callback(event)
+
+    h.rig.transport._emit = corrupt_ready
+    h.control.set_status(status_for_streaming(
+        h.destination, attempt_id=str(state.operation_id), video_width=1280, video_height=720,
+    ))
+    await manager.dispatch(SubmitCredential(
+        receiver_id=state.receiver_id, challenge_id=state.credential_prompt.challenge.challenge_id,
+        value=SensitiveText("single-corrupted-ready-owner"),
+    ))
+    h.control.reply.resolve(Ok(value=None))
+    await settle_resources(h.rig)
+    await advance_credential_observation(h.rig)
+    assert len(correct) == 1
+    current = manager.snapshot(state.receiver_id)
+    assert current.credential_prompt.report is None
+    assert current.stream == correct[0][0].handle
+    assert current.stream.daemon_instance_uuid == state.credential_prompt.request.daemon_instance_uuid
+    assert current.stream.endpoint_generation == state.target.endpoint_generation
+    ctx = manager.context(state.receiver_id)
+    assert not ctx._mirror_ready_by_lease
+    emit(*correct[0])
+    await settle_resources(h.rig)
+    assert manager.snapshot(state.receiver_id).credential_prompt.report == "connected"
+
+
+@pytest.mark.asyncio
+async def test_capped_credential_ready_rejects_daemon_replacement(tmp_path):
+    await assert_capped_ready_owner_fenced(tmp_path, "daemon")
+
+
+@pytest.mark.asyncio
+async def test_capped_credential_ready_rejects_endpoint_generation_change(tmp_path):
+    await assert_capped_ready_owner_fenced(tmp_path, "endpoint")
+
+
+@pytest.mark.asyncio
+async def test_capped_credential_ready_rejects_trust_generation_change(tmp_path):
+    await assert_capped_ready_owner_fenced(tmp_path, "trust")
 
 
 @pytest.mark.asyncio

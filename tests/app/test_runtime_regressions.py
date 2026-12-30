@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -8,8 +9,12 @@ from typing import Any
 import pytest
 
 from airplay_linux import app
+from airplay_linux.app import parse_args
 from airplay_linux.diagnostics import diagnostic
-from airplay_linux.domain.resources import Err, ErrorCode, Ok
+from airplay_linux.domain.records import SavedReceiver
+from airplay_linux.domain.resources import (
+    Err, ErrorCode, MirrorVideoPolicy, Mode, Ok, Size, StartRequest,
+)
 from airplay_linux.policy.capabilities import EnvironmentProbe
 from airplay_linux.process.daemon_registry import DaemonRegistry
 from airplay_linux.runtime import RuntimeConfig, build_runtime
@@ -24,6 +29,122 @@ def _config(tmp_path: Path, *, live: bool = False) -> RuntimeConfig:
         runtime_root=tmp_path / "runtime",
         live=live,
     )
+
+
+@pytest.mark.asyncio
+async def test_runtime_config_installs_mirror_policy_in_all_dependency_branches(tmp_path, monkeypatch):
+    from airplay_linux import runtime as composition
+    from airplay_linux.domain.ports import CommandOutput
+    from airplay_linux.testing.adapters import FakeProcess
+
+    class NoBackendProcess(FakeProcess):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        async def run(self, spec, timeout, stdin=None):
+            self.calls.append((spec, timeout, stdin))
+            return Ok(value=CommandOutput(exit_code=1, stdout=b"", stderr=b""))
+
+    rig = SessionRig()
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    config = RuntimeConfig(
+        state_root=tmp_path / "injected-state", runtime_root=tmp_path / "injected-run", live=False,
+        mirror_video_policy=policy,
+    )
+    injected = await build_runtime(config, {"deps": replace(
+        rig.deps, mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1280, height=720)),
+    )})
+    assert isinstance(injected, Ok)
+    injected_runtime = injected.value
+    assert injected_runtime.deps.mirror_video_policy == policy
+    assert injected_runtime.manager.deps is injected_runtime.deps
+    assert injected_runtime.startup_recovery.deps is injected_runtime.deps
+    assert injected_runtime.persistence.manager is injected_runtime.manager
+
+    async def unavailable_backend(_process):
+        return Err(error=diagnostic(ErrorCode.dependency_missing))
+
+    async def checked_environment(_probe):
+        return rig.deps.capabilities()
+
+    monkeypatch.setattr(composition, "probe_backend", unavailable_backend)
+    monkeypatch.setattr(EnvironmentProbe, "check", checked_environment)
+    process = NoBackendProcess()
+    production = await build_runtime(config, {"process": process})
+    assert isinstance(production, Ok)
+    production_runtime = production.value
+    assert production_runtime.deps.mirror_video_policy == policy
+    assert production_runtime.manager.deps is production_runtime.deps
+    assert production_runtime.startup_recovery.deps is production_runtime.deps
+    assert production_runtime.persistence.manager is production_runtime.manager
+    assert process.calls == []
+    assert process.spawned == []
+    assert process.terminated == []
+    await injected_runtime.shutdown()
+    await production_runtime.shutdown()
+
+
+def test_mirror_video_policy_never_enters_start_request_or_preferences():
+    assert "mirror_video_policy" not in {field.name for field in fields(StartRequest)}
+    assert "mirror_video_size" not in {field.name for field in fields(StartRequest)}
+    assert "mirror_video_policy" not in {field.name for field in fields(SavedReceiver)}
+    assert "mirror_video_size" not in {field.name for field in fields(SavedReceiver)}
+    with pytest.raises(TypeError):
+        StartRequest(mode=Mode.MIRROR, mirror_video_policy=MirrorVideoPolicy())
+
+
+@pytest.mark.parametrize("command", [[], ["--diagnostics"], ["--check-environment"]])
+def test_invalid_mirror_max_resolution_exits_before_runtime_boundaries(
+    command, monkeypatch, capsys,
+):
+    from airplay_linux.process.instance import InstanceGuard
+    from airplay_linux.process.linux import LinuxProcessRunner
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid Mirror maximum reached a runtime boundary")
+
+    monkeypatch.setattr(app, "_roots", unexpected)
+    monkeypatch.setattr(app, "_run_guarded", unexpected)
+    monkeypatch.setattr(app, "build_runtime", unexpected)
+    monkeypatch.setattr(InstanceGuard, "acquire", unexpected)
+    monkeypatch.setattr(LinuxProcessRunner, "run", unexpected)
+    monkeypatch.setattr(LinuxProcessRunner, "spawn", unexpected)
+    monkeypatch.setattr(EnvironmentProbe, "from_environment", unexpected)
+
+    with pytest.raises(SystemExit) as raised:
+        app.main([*command, "--mirror-max-resolution", "1921x1080"])
+    assert raised.value.code == 2
+    assert "mirror maximum resolution must be WIDTHxHEIGHT with even dimensions from 2 to 16384" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["--diagnostics", "--check-environment"])
+def test_read_only_commands_accept_mirror_max_resolution_without_starting_sessions(
+    command, monkeypatch, capsys,
+):
+    from airplay_linux.process.instance import InstanceGuard
+    from airplay_linux.process.linux import LinuxProcessRunner
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("read-only command reached session startup")
+
+    async def checked_environment(_probe):
+        return "checked environment"
+
+    monkeypatch.setattr(app, "_roots", unexpected)
+    monkeypatch.setattr(app, "_run_guarded", unexpected)
+    monkeypatch.setattr(app, "build_runtime", unexpected)
+    monkeypatch.setattr(InstanceGuard, "acquire", unexpected)
+    monkeypatch.setattr(LinuxProcessRunner, "run", unexpected)
+    monkeypatch.setattr(LinuxProcessRunner, "spawn", unexpected)
+    monkeypatch.setattr(EnvironmentProbe, "check", checked_environment)
+
+    argv = [command, "--mirror-max-resolution", "1920x1080"]
+    assert parse_args(argv).mirror_max_resolution == MirrorVideoPolicy(
+        max_size=Size(width=1920, height=1080),
+    )
+    assert app.main(argv) == 0
+    assert capsys.readouterr().out
 
 
 @pytest.mark.asyncio

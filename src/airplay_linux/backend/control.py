@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, runtime_checkable
 from uuid import UUID
@@ -20,9 +21,12 @@ from airplay_linux.backend.contract import (
     CredentialDispatchFailure,
     CredentialSubmissionReply,
     DevicesReply,
+    DisconnectReply,
     StatusReply,
     decode_devices,
+    decode_disconnect,
     decode_status,
+    reject_duplicates,
 )
 from airplay_linux.diagnostics import diagnostic
 from airplay_linux.domain.identity import ReceiverTarget
@@ -50,8 +54,10 @@ from airplay_linux.domain.resources import (
     Diagnostic,
     Err,
     ErrorCode,
+    MirrorVideoPolicy,
     Ok,
     Result,
+    Size,
     VolumeLevel,
     NoReplyReason,
 )
@@ -59,6 +65,52 @@ from airplay_linux.domain.resources import (
 
 if TYPE_CHECKING:
     from airplay_linux.domain.records import DaemonRecord
+
+
+_ATTEMPT_ID_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def _validate_attempt_id(value: str | None, *, name: str = "attempt_id") -> None:
+    if value is None:
+        return
+    if type(value) is not str:
+        raise TypeError(f"{name} must be a string or None")
+    if _ATTEMPT_ID_RE.fullmatch(value) is None:
+        raise ValueError(f"{name} has invalid format")
+
+
+def _validate_max_resolution(value: Size | None, *, name: str = "max_resolution") -> None:
+    try:
+        MirrorVideoPolicy(max_size=value)
+        if value is not None:
+            # Recheck the dimensions of an existing, potentially forged Size.
+            Size(width=value.width, height=value.height)
+    except (TypeError, ValueError) as error:
+        if type(value) is not Size and value is not None:
+            raise TypeError(f"{name} must be a Size or None") from error
+        raise ValueError(f"{name} must have even integer dimensions between 2 and 16384") from error
+
+
+def _validate_connect_resolution(max_resolution: Size | None, attempt_id: str | None) -> None:
+    _validate_max_resolution(max_resolution)
+    _validate_attempt_id(attempt_id)
+    if (max_resolution is None) != (attempt_id is None):
+        raise ValueError("connect max_resolution and attempt_id must be provided together")
+
+
+def _validate_credential_resolution(max_resolution: Size | None, attempt_id: str | None) -> None:
+    _validate_max_resolution(max_resolution)
+    _validate_attempt_id(attempt_id)
+    if max_resolution is not None and attempt_id is None:
+        raise ValueError("credential max_resolution requires attempt_id")
+
+
+def _validate_disconnect_resolution(attempt_id: str | None, resolution_failure_ack: bool) -> None:
+    _validate_attempt_id(attempt_id)
+    if type(resolution_failure_ack) is not bool:
+        raise TypeError("resolution_failure_ack must be a boolean")
+    if resolution_failure_ack and attempt_id is None:
+        raise ValueError("resolution_failure_ack requires attempt_id")
 
 
 class BackendOperation(StrEnum):
@@ -118,8 +170,11 @@ class ConnectPayload:
     credential: SensitiveText | str | None = field(default=None, repr=False)
     audio: AudioPolicy | None = None
     initial_volume: VolumeLevel | None = None
+    max_resolution: Size | None = None
+    attempt_id: str | None = None
 
     def __post_init__(self) -> None:
+        _validate_connect_resolution(self.max_resolution, self.attempt_id)
         if self.audio is not None and (
             type(self.audio) is not AudioPolicy or type(self.audio.enabled) is not bool
         ):
@@ -131,6 +186,17 @@ class ConnectPayload:
         source = "<present>" if self.source is not None else "None"
         credential = "<redacted>" if self.credential is not None else "None"
         return f"ConnectPayload(source={source}, credential={credential})"
+
+
+@dataclass(frozen=True, kw_only=True)
+class DisconnectPayload:
+    """Optional attempt correlation for a target-bound disconnect."""
+
+    attempt_id: str | None = None
+    resolution_failure_ack: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_disconnect_resolution(self.attempt_id, self.resolution_failure_ack)
 
 
 @dataclass(frozen=True, repr=False)
@@ -176,6 +242,11 @@ class CredentialPayload:
     value: SensitiveText | str
     audio: AudioPolicy | None = None
     initial_volume: VolumeLevel | None = None
+    max_resolution: Size | None = None
+    attempt_id: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_credential_resolution(self.max_resolution, self.attempt_id)
 
     def __repr__(self) -> str:
         return "CredentialPayload(value=<redacted>)"
@@ -228,6 +299,7 @@ class ModesPayload:
 BackendPayload: TypeAlias = (
     EmptyPayload
     | ConnectPayload
+    | DisconnectPayload
     | CredentialPayload
     | MutePayload
     | VolumePayload
@@ -395,6 +467,27 @@ def _err(code: ErrorCode, *, command: str | None = None) -> Err:
     return Err(error=_diag(code, command=command))
 
 
+def _resolution_payload_error(payload: BackendPayload) -> Err | None:
+    try:
+        if isinstance(payload, ConnectPayload):
+            _validate_connect_resolution(payload.max_resolution, payload.attempt_id)
+        elif isinstance(payload, CredentialPayload):
+            _validate_credential_resolution(payload.max_resolution, payload.attempt_id)
+        elif isinstance(payload, DisconnectPayload):
+            _validate_disconnect_resolution(payload.attempt_id, payload.resolution_failure_ack)
+    except (TypeError, ValueError):
+        return _err(ErrorCode.invalid_input)
+    return None
+
+
+def _has_resolution_options(payload: BackendPayload) -> bool:
+    if isinstance(payload, (ConnectPayload, CredentialPayload)):
+        return payload.max_resolution is not None or payload.attempt_id is not None
+    if isinstance(payload, DisconnectPayload):
+        return payload.attempt_id is not None or payload.resolution_failure_ack is True
+    return False
+
+
 def _default_features() -> BackendFeatures:
     # These are the capabilities usable through the documented v0.5 CLI.  The
     # application-owned lifecycle and trust/source gates remain deliberately off.
@@ -484,8 +577,13 @@ class PublishedDoubletakeProfile:
             return _err(ErrorCode.unsupported_operation)
         if type(self.socket_path) is not str or not self.socket_path or not self.socket_path.startswith("/") or "\x00" in self.socket_path:
             return _err(ErrorCode.stale_socket)
-        if not isinstance(payload, (EmptyPayload, ConnectPayload, CredentialPayload, MutePayload, VolumePayload, AudioGatePayload, SourcePayload, PairingPayload, ModesPayload)):
+        if not isinstance(payload, (EmptyPayload, ConnectPayload, DisconnectPayload, CredentialPayload, MutePayload, VolumePayload, AudioGatePayload, SourcePayload, PairingPayload, ModesPayload)):
             return _err(ErrorCode.invalid_input)
+        resolution_error = _resolution_payload_error(payload)
+        if resolution_error is not None:
+            return resolution_error
+        if _has_resolution_options(payload) and not self.features.target_resolution:
+            return _err(ErrorCode.unsupported_operation)
 
         target_text: str | None = None
         if target is not None:
@@ -508,8 +606,17 @@ class PublishedDoubletakeProfile:
                 return _err(ErrorCode.unsupported_operation)
             if op in {BackendOperation.mute, BackendOperation.unmute} and not isinstance(payload, (EmptyPayload, MutePayload)):
                 return _err(ErrorCode.invalid_input)
-            if op is BackendOperation.disconnect and not isinstance(payload, EmptyPayload):
-                return _err(ErrorCode.invalid_input)
+            if op is BackendOperation.disconnect:
+                if not isinstance(payload, (EmptyPayload, DisconnectPayload)):
+                    return _err(ErrorCode.invalid_input)
+                arguments = (op.value, target_text)
+                if isinstance(payload, DisconnectPayload) and payload.attempt_id is not None:
+                    arguments += ("--attempt-id", payload.attempt_id)
+                if isinstance(payload, DisconnectPayload) and payload.resolution_failure_ack:
+                    arguments += ("--resolution-failure-ack",)
+                return Ok(value=ProfileCommand(argv=(
+                    "doubletake-ctl", "-socket", self.socket_path, *arguments,
+                )))
             return Ok(value=ProfileCommand(argv=(
                 "doubletake-ctl", "-socket", self.socket_path, op.value, target_text,
             )))
@@ -552,13 +659,19 @@ class PublishedDoubletakeProfile:
                         or (payload.initial_volume is not None and payload.audio is not None and not payload.audio.enabled)
                     ):
                         return _err(ErrorCode.invalid_input)
-                    arguments = () if payload.audio is None else ("--audio", "on" if payload.audio.enabled else "off")
-                    if payload.initial_volume is not None:
-                        arguments += ("--volume", str(payload.initial_volume.value))
-                    return Ok(value=ProfileCommand(argv=(
-                        "doubletake-ctl", "-socket", self.socket_path, "connect",
-                        target_text, *arguments,
-                    )))
+                arguments = ()
+                if payload.audio is not None:
+                    arguments += ("--audio", "on" if payload.audio.enabled else "off")
+                if payload.initial_volume is not None:
+                    arguments += ("--volume", str(payload.initial_volume.value))
+                if payload.max_resolution is not None:
+                    arguments += ("--max-resolution", f"{payload.max_resolution.width}x{payload.max_resolution.height}")
+                if payload.attempt_id is not None:
+                    arguments += ("--attempt-id", payload.attempt_id)
+                return Ok(value=ProfileCommand(argv=(
+                    "doubletake-ctl", "-socket", self.socket_path, "connect",
+                    target_text, *arguments,
+                )))
             return Ok(value=ProfileCommand(argv=(
                 "doubletake-ctl", "-socket", self.socket_path, "connect", target_text,
             )))
@@ -598,6 +711,13 @@ class PublishedDoubletakeProfile:
             )
             if payload.initial_volume is not None:
                 arguments += ("--volume", str(payload.initial_volume.value))
+            if payload.max_resolution is not None:
+                arguments += (
+                    "--max-resolution",
+                    f"{payload.max_resolution.width}x{payload.max_resolution.height}",
+                )
+            if payload.attempt_id is not None:
+                arguments += ("--attempt-id", payload.attempt_id)
             completed = (
                 "doubletake-ctl", "-socket", self.socket_path, "connect",
                 target_text, *arguments, credential,
@@ -665,10 +785,15 @@ class ApplicationContractProfile(PublishedDoubletakeProfile):
             return _err(ErrorCode.stale_socket)
         if not isinstance(
             payload,
-            (EmptyPayload, ConnectPayload, CredentialPayload, MutePayload,
+            (EmptyPayload, ConnectPayload, DisconnectPayload, CredentialPayload, MutePayload,
              VolumePayload, AudioGatePayload, SourcePayload, PairingPayload, ModesPayload),
         ):
             return _err(ErrorCode.invalid_input)
+        resolution_error = _resolution_payload_error(payload)
+        if resolution_error is not None:
+            return resolution_error
+        if _has_resolution_options(payload) and not self.features.target_resolution:
+            return _err(ErrorCode.unsupported_operation)
         target_text: str | None = None
         if target is not None:
             if not isinstance(target, ReceiverTarget) or type(target.canonical_host) is not str:
@@ -942,7 +1067,15 @@ class PublishedDoubletakeControl:
             response = self._response_object(output)
         except Exception:
             return _credential_uncertain("malformed_reply")
-        if not isinstance(response, dict) or type(response.get("ok")) is not bool:
+        if not isinstance(response, dict):
+            return _credential_uncertain("malformed_reply")
+        fixed_negative = _fixed_negative_diagnostic(
+            response, output.exit_code, BackendOperation.submit_pairing,
+            target, payload, credential=True,
+        )
+        if fixed_negative is _FIXED_NEGATIVE_MALFORMED:
+            return _credential_uncertain("malformed_reply")
+        if type(response.get("ok")) is not bool:
             return _credential_uncertain("malformed_reply")
         reply_at = self._now()
         accepted = response["ok"]
@@ -963,6 +1096,14 @@ class PublishedDoubletakeControl:
             )
         if accepted:
             return CredentialSubmissionReply(reply_at=reply_at, accepted=True)
+        if isinstance(fixed_negative, Diagnostic):
+            return CredentialDispatchFailure(
+                error=fixed_negative,
+                dispatch_state="acknowledged",
+                refusal="rejected",
+                reply_at=reply_at,
+                reply_accepted=False,
+            )
         return CredentialDispatchFailure(
             error=_diag(ErrorCode.receiver_rejected),
             dispatch_state="acknowledged",
@@ -1072,8 +1213,8 @@ class PublishedDoubletakeControl:
     def _response_object(output: CommandOutput) -> object:
         try:
             raw = output.stdout.decode("utf-8")
-            return json.loads(raw)
-        except (AttributeError, UnicodeDecodeError, json.JSONDecodeError):
+            return json.loads(raw, object_pairs_hook=reject_duplicates)
+        except (AttributeError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             return None
 
     @staticmethod
@@ -1245,12 +1386,57 @@ class PublishedDoubletakeControl:
             return process_result
         output = process_result.value
         response = self._response_object(output)
-        if not isinstance(response, dict) or type(response.get("ok")) is not bool:
+        if not isinstance(response, dict):
+            if (
+                response is not None
+                and op is BackendOperation.disconnect
+                and isinstance(payload, DisconnectPayload)
+                and payload.attempt_id is not None
+            ):
+                return _err(ErrorCode.dependency_incompatible)
             return _err(
                 ErrorCode.daemon_failed
                 if output.exit_code != 0
                 else ErrorCode.dependency_incompatible
             )
+        fixed_negative = _fixed_negative_diagnostic(
+            response, output.exit_code, op, target, payload,
+        )
+        if fixed_negative is _FIXED_NEGATIVE_MALFORMED:
+            return _err(ErrorCode.dependency_incompatible)
+        if isinstance(fixed_negative, Diagnostic):
+            return Err(error=fixed_negative)
+        if type(response.get("ok")) is not bool:
+            if (
+                op is BackendOperation.disconnect
+                and isinstance(payload, DisconnectPayload)
+                and payload.attempt_id is not None
+            ):
+                return _err(ErrorCode.dependency_incompatible)
+            return _err(
+                ErrorCode.daemon_failed
+                if output.exit_code != 0
+                else ErrorCode.dependency_incompatible
+            )
+        if (
+            op is BackendOperation.disconnect
+            and isinstance(payload, DisconnectPayload)
+            and payload.attempt_id is not None
+        ):
+            if target is None:
+                return _err(ErrorCode.dependency_incompatible)
+            expected_exit = 0 if response["ok"] else 1
+            if output.exit_code != expected_exit:
+                return _err(ErrorCode.dependency_incompatible)
+            parsed = decode_disconnect(
+                response, target=target.canonical_host, attempt_id=payload.attempt_id,
+            )
+            if isinstance(parsed, Err):
+                return parsed
+            if parsed.outcome == "attempt_mismatch":
+                return _err(ErrorCode.cleanup_timeout)
+            self._emit(BackendNotice(kind=BackendNoticeKind.stream, target=parsed.target))
+            return Ok(value=parsed)
         if response["ok"] is False:
             # The published CLI uses exit 1 for this valid rejection envelope.
             # Keep rejection fixed and operation-specific; never copy its free
@@ -1303,10 +1489,14 @@ class PublishedDoubletakeControl:
 
         if op in {BackendOperation.mute, BackendOperation.unmute}:
             parsed = _parse_mute_ack(response, op, target)
+        elif op is BackendOperation.disconnect:
+            parsed = _parse_disconnect_ack(response, target, payload)
         else:
             parsed = _parse_ack(response, op, target)
         if isinstance(parsed, Err):
             return parsed
+        if isinstance(parsed, DisconnectReply) and parsed.outcome == "attempt_mismatch":
+            return _err(ErrorCode.cleanup_timeout)
         self._emit(BackendNotice(kind=BackendNoticeKind.stream, target=parsed.target))
         return Ok(value=parsed)
 
@@ -1551,6 +1741,94 @@ def _rejection_code(operation: BackendOperation) -> ErrorCode:
     return ErrorCode.receiver_rejected
 
 
+_FIXED_NEGATIVE_MALFORMED = object()
+_FIXED_INVALID_INPUT_ERRORS = frozenset({
+    "invalid_input", "stale_start_options", "attempt_reused",
+})
+
+
+def _fixed_negative_diagnostic(
+    value: dict[str, object], exit_code: int, operation: BackendOperation,
+    target: ReceiverTarget | None, payload: BackendPayload, *, credential: bool = False,
+) -> Diagnostic | object | None:
+    code = value.get("code")
+    error = value.get("error")
+    if "code" not in value:
+        if type(error) is str and (
+            error in _FIXED_INVALID_INPUT_ERRORS or error == "cleanup_timeout"
+        ):
+            return _FIXED_NEGATIVE_MALFORMED
+        return None
+    if (
+        type(code) is not str or type(error) is not str
+        or value.get("ok") is not False or exit_code != 1
+        or "disconnect_outcome" in value or "outcome" in value
+    ):
+        return _FIXED_NEGATIVE_MALFORMED
+
+    expected_attempt = getattr(payload, "attempt_id", None)
+    identity_fields = {name for name in ("target", "attempt_id") if name in value}
+    if identity_fields:
+        if identity_fields != {"target", "attempt_id"}:
+            return _FIXED_NEGATIVE_MALFORMED
+        expected_target = target.canonical_host if target is not None else None
+        if type(value["target"]) is not str or value["target"] != expected_target:
+            return _FIXED_NEGATIVE_MALFORMED
+        if (
+            type(value["attempt_id"]) is not str
+            or expected_attempt is None
+            or value["attempt_id"] != expected_attempt
+        ):
+            return _FIXED_NEGATIVE_MALFORMED
+
+    if code == "invalid_input":
+        if operation not in {
+            BackendOperation.connect, BackendOperation.disconnect,
+            BackendOperation.submit_pairing,
+        }:
+            return _FIXED_NEGATIVE_MALFORMED
+        if error not in _FIXED_INVALID_INPUT_ERRORS:
+            return _FIXED_NEGATIVE_MALFORMED
+        return replace(_diag(ErrorCode.invalid_input), detail=error)
+
+    if code != "cleanup_timeout" or error != "cleanup_timeout":
+        return _FIXED_NEGATIVE_MALFORMED
+    if "disconnect_outcome" in value:
+        return _FIXED_NEGATIVE_MALFORMED
+    if credential:
+        return replace(_diag(ErrorCode.cleanup_timeout), detail=error)
+    if operation is not BackendOperation.disconnect or not isinstance(payload, DisconnectPayload):
+        return _FIXED_NEGATIVE_MALFORMED
+    if target is None or payload.attempt_id is None or identity_fields != {"target", "attempt_id"}:
+        return _FIXED_NEGATIVE_MALFORMED
+    return replace(_diag(ErrorCode.cleanup_timeout), detail=error)
+
+
+def _parse_disconnect_ack(
+    value: object,
+    target: ReceiverTarget | None,
+    payload: BackendPayload,
+) -> AckReply | DisconnectReply | Err:
+    if not isinstance(payload, DisconnectPayload) or payload.attempt_id is None:
+        if type(value) is not dict or type(value.get("ok")) is not bool:
+            return _err(ErrorCode.dependency_incompatible)
+        if value["ok"] is not True:
+            return _err(ErrorCode.receiver_rejected)
+        state = value.get("state")
+        if state is not None and (type(state) is not str or not state):
+            return _err(ErrorCode.dependency_incompatible)
+        return AckReply(
+            operation=BackendOperation.disconnect.value,
+            state=state,
+            target=target.canonical_host if target is not None else None,
+        )
+    if target is None or type(value) is not dict:
+        return _err(ErrorCode.dependency_incompatible)
+    return decode_disconnect(
+        value, target=target.canonical_host, attempt_id=payload.attempt_id,
+    )
+
+
 def _parse_ack(
     value: object,
     operation: BackendOperation,
@@ -1618,6 +1896,7 @@ __all__ = [
     "CredentialSubmissionReply",
     "CredentialPayload",
     "DevicesReply",
+    "DisconnectPayload",
     "DispatchFence",
     "EmptyPayload",
     "Handshake",

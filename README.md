@@ -24,7 +24,17 @@ Nothing is installed automatically. `airplay-linux --check-environment` reports 
 airplay-linux                  # start the dashboard
 airplay-linux --diagnostics    # print the diagnostic catalog and exit (read-only)
 airplay-linux --check-environment
+airplay-linux --mirror-max-resolution 1920x1080
 ```
+
+Omitting `--mirror-max-resolution` selects automatic Mirror sizing. A supplied value must be
+`WIDTHxHEIGHT` with even dimensions from 2 through 16384; `auto` is not an accepted value. The
+policy applies to every Mirror started by this application instance, so changing it takes effect
+after restarting the application. The backend must independently prove target-resolution support
+before a capped Start is dispatched. The readout reports the actual encoded dimensions when they
+are verified and shows `Unknown` while that observation is unavailable. Source geometry,
+backend-fitted capture size and actual encoded size are separate measurements. The option does
+not create per-receiver preferences and does not set Virtual display resolution.
 
 ## Two modes
 
@@ -62,15 +72,14 @@ network namespace pins in the child's argv and the child requires both to differ
 process inside a user namespace may not read its parent's `/proc/<pid>/ns` entries. Public
 admission requires `owned_daemon_control`, `keyring` and `multi_target`.
 
-A full-chain build must advertise `capabilities-v1`, `status-source` and
-`status-source-complete`; the installed four-token pair additionally advertises `target-volume`.
-That pair is installed in `/home/bin`; the rebuild identity, artifact hashes and observed
-sender/ctl contracts are recorded in [docs/backend-fork.md](docs/backend-fork.md). The previous
-three-token build is retained as `/home/bin/doubletake.prev` (the older two-token pair as
-`*.prev-2token`) for rollback. Recognition still requires the matching sender/ctl help surface as
-well as the tokens, so a later or foreign build cannot inherit this profile. The upstream fork
-branch `capture-report-selected-source` advertises no tokens, so it is not an installation
-candidate.
+A complete backend chain advertises `capabilities-v1`, `status-source`,
+`status-source-complete`, `target-volume` and `target-resolution`. The pair installed in
+`/home/bin` is the historical four-token build recorded in [docs/backend-fork.md](docs/backend-fork.md)
+and does not establish target-resolution support. Capped starts remain unavailable until the
+installed sender and ctl both match the fifth-patch contract. Recognition requires the matching
+sender/ctl help surface as well as the tokens, so a later or foreign build cannot inherit this
+profile. The upstream fork branch `capture-report-selected-source` advertises no tokens, so it is
+not an installation candidate.
 
 Startup capability evidence is derived from the composition's own admission result, not from the public
 help probe: the report sees exactly the `owned_daemon_control`, `keyring`, `physical_source` and
@@ -87,10 +96,13 @@ output. Window or virtual sources, missing position, a different monitor or ambi
 produce `unsupported_source`.
 
 During an operator-started Mirror, a proven `credential_relay` profile can present a PIN/password
-prompt for the started target. The application reports success only when that target's status reports
-`streaming`. A command reply alone does not establish success, and a non-streaming result does not
-identify why the target did not stream. The application never stores or remembers the entered
-credential. Virtual-display starts do not produce a credential prompt.
+prompt for the started target. A capped acquisition retains the Start operation ID through
+credential submission, status observation, refusal and cleanup. The application reports success
+only when that exact target and attempt are streaming and the reported encoded dimensions fit the
+configured maximum. A command reply alone does not establish success, and a non-streaming result
+does not identify why the target did not stream. The application never stores or remembers the
+entered credential. Virtual-display starts use automatic video sizing and Mirror telemetry cannot
+change their resolution authority. Virtual-display starts do not produce a credential prompt.
 
 The public backend still withholds `foreground_control`, `owner_handshake`, `target_bound_pairing`,
 `provisional_commit`, `cancel_pairing`, `revoke_pairing`, `audio_restart` and `query_modes`. The

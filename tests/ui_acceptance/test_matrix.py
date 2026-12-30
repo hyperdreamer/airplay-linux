@@ -75,6 +75,7 @@ from airplay_linux.domain.resources import (
     DisplayState,
     Err,
     ErrorCode,
+    MirrorVideoPolicy,
     Mode,
     Ok,
     ResolutionDecision,
@@ -168,9 +169,15 @@ class AcceptanceScreenCast:
 class AcceptanceTransport(FakeTransport):
     """Echo the caller's lease and publish the backend's explicit ready event."""
 
-    def __init__(self, *, ready: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        ready: bool = True,
+        video_sizes: dict[ReceiverId, Size] | None = None,
+    ) -> None:
         super().__init__()
         self.ready = ready
+        self.video_sizes = video_sizes or {}
 
     def _new_handle(self, destination, operation):
         handle = super()._new_handle(destination, operation)
@@ -179,19 +186,31 @@ class AcceptanceTransport(FakeTransport):
         self.streams[handle.lease_id] = handle
         return handle
 
-    async def start_stream(self, destination, source, audio, operation, *, initial_volume=None):
-        result = await super().start_stream(destination, source, audio, operation, initial_volume=initial_volume)
-        if isinstance(result, Ok) and self.ready:
-            self.emit(TransportEvent(
-                kind=TransportEventKind.ready,
-                receiver_id=destination.receiver_id,
-                stream=result.value,
-                endpoint_fingerprint=destination.endpoint_fingerprint,
-                endpoint_generation=destination.endpoint_generation,
-                daemon_instance_uuid=result.value.daemon_instance_uuid,
-                context=operation,
-                payload=EmptyPayload(),
-            ))
+    async def start_stream(
+        self, destination, source, audio, operation, *, initial_volume=None,
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
+    ):
+        result = await super().start_stream(
+            destination, source, audio, operation, initial_volume=initial_volume,
+            mirror_video_policy=mirror_video_policy,
+        )
+        if isinstance(result, Ok):
+            handle = result.value
+            if destination.receiver_id in self.video_sizes:
+                handle = replace(handle, video_size=self.video_sizes[destination.receiver_id])
+                result = Ok(value=handle)
+            self.streams[handle.lease_id] = handle
+            if self.ready:
+                self.emit(TransportEvent(
+                    kind=TransportEventKind.ready,
+                    receiver_id=destination.receiver_id,
+                    stream=handle,
+                    endpoint_fingerprint=destination.endpoint_fingerprint,
+                    endpoint_generation=destination.endpoint_generation,
+                    daemon_instance_uuid=handle.daemon_instance_uuid,
+                    context=operation,
+                    payload=EmptyPayload(),
+                ))
         return result
 
     async def stop_audio(self, handle, operation):
@@ -612,6 +631,7 @@ async def build(qtbot: Any, qapp: QApplication, tmp_path: Path):
         handed: tuple[DisplayHandle, ...] = (),
         checked_in: tuple[SessionSnapshot, ...] = (),
         discovered: tuple[str, ...] = (),
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
         start: bool = True,
     ) -> UiApplication:
         rig = SessionRig()
@@ -662,6 +682,7 @@ async def build(qtbot: Any, qapp: QApplication, tmp_path: Path):
                 state_root=tmp_path / f"app{index}" / "state",
                 runtime_root=tmp_path / f"app{index}" / "runtime",
                 live=True,
+                mirror_video_policy=mirror_video_policy,
             ),
             {"deps": rig.deps, "screencast": AcceptanceScreenCast()},
         )

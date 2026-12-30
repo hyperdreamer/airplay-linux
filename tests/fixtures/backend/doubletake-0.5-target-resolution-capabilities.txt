@@ -1,0 +1,5 @@
+capabilities-v1
+status-source
+status-source-complete
+target-volume
+target-resolution

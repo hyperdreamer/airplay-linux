@@ -1285,6 +1285,20 @@ def test_a_complete_session_record_round_trips():
     assert decode_session(encode_session(snapshot)) == snapshot
 
 
+def test_mirror_telemetry_does_not_change_session_wire_bytes():
+    base = rich_snapshot()
+    size = Size(width=1280, height=720)
+    with_size = replace(base, mirror_video_size=size, stream=replace(base.stream, video_size=size))
+    assert encode_session(with_size) == encode_session(base)
+    payload = encode_session(with_size)
+    assert b"mirror_video_size" not in payload
+    assert b"video_size" not in payload
+    decoded = decode_session(payload)
+    assert decoded.mirror_video_size is None
+    assert decoded.stream.video_size is None
+    assert encode_session(decoded) == encode_session(base)
+
+
 def test_legacy_session_stream_without_source_connector_decodes_strictly():
     snapshot = rich_snapshot()
     document = json.loads(encode_session(snapshot))

@@ -9,14 +9,20 @@ import pytest
 
 from airplay_linux import runtime as runtime_module
 from airplay_linux.diagnostics import diagnostic
-from airplay_linux.domain.messages import EffectEvent
+from airplay_linux.domain.messages import (
+    ConfirmSwitch, EffectEvent, RetryAudio, Start, StartVideoOnly,
+)
 from airplay_linux.domain.operations import OperationId
 from airplay_linux.domain.records import SessionSnapshot
-from airplay_linux.domain.resources import CapabilityReport, Err, ErrorCode, Ok, TrustState
+from airplay_linux.domain.resources import (
+    AudioPolicy, CapabilityReport, Err, ErrorCode, MirrorVideoPolicy, Mode, Ok,
+    ResolutionDecision, ResolutionEvidence, SessionPhase, Size, StartRequest, TrustState,
+)
 from airplay_linux.policy.capabilities import EnvironmentProbe
 from airplay_linux.runtime import Runtime, RuntimeConfig, build_runtime
+from airplay_linux.session.testing import SessionRig
 from airplay_linux.storage import AtomicFiles, JsonSessionStore
-from airplay_linux.testing.builders import target
+from airplay_linux.testing.builders import physical, target
 
 
 @pytest.fixture(autouse=True)
@@ -50,6 +56,104 @@ async def close_runtime(runtime: Runtime) -> None:
         await runtime.persistence.close()
         for subscription in tuple(runtime.startup_recovery.manager._subscriptions):
             subscription.close()
+
+
+def composed_rig(policy: MirrorVideoPolicy) -> SessionRig:
+    rig = SessionRig()
+    for subscription in rig.manager._subscriptions:
+        subscription.close()
+    rig.deps = replace(rig.deps, mirror_video_policy=policy)
+    rig.manager = runtime_module.compose_manager(rig.deps)
+    return rig
+
+
+def virtual_decision(destination):
+    return ResolutionDecision(
+        size=Size(width=1920, height=1080), source="user",
+        evidence=ResolutionEvidence(
+            origin="picker", reliable=True, receiver_id=destination.receiver_id,
+            endpoint_fingerprint=destination.endpoint_fingerprint,
+        ),
+    )
+
+
+async def start_virtual_composed(rig: SessionRig, destination) -> None:
+    rig.discovery.add_target(destination)
+    await rig.manager.dispatch(Start(
+        receiver_id=destination.receiver_id,
+        request=StartRequest(mode=Mode.VIRTUAL, resolution=virtual_decision(destination)),
+    ))
+    await rig.settle()
+
+
+@pytest.mark.asyncio
+async def test_composed_mirror_starts_keep_instance_video_policy():
+    policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
+    expected_policy = {"max_size": {"width": 1920, "height": 1080}}
+
+    source = physical("HDMI-1")
+    rig = composed_rig(policy)
+    destination = target()
+    rig.discovery.add_target(destination)
+    rig.capture.add_physical(source)
+    await rig.manager.dispatch(Start(
+        receiver_id=destination.receiver_id,
+        request=StartRequest(
+            mode=Mode.MIRROR, source=source, audio=AudioPolicy(enabled=False),
+        ),
+    ))
+    await rig.settle()
+    call = rig.transport.journal.calls("transport.start_stream")[-1]
+    assert call["mirror_video_policy"] == expected_policy
+
+    rig = composed_rig(policy)
+    destination = target()
+    rig.discovery.add_target(destination)
+    await rig.manager.dispatch(Start(
+        receiver_id=destination.receiver_id,
+        request=StartRequest(
+            mode=Mode.MIRROR, source=None, audio=AudioPolicy(enabled=False),
+        ),
+    ))
+    await rig.settle()
+    call = rig.transport.journal.calls("transport.start_stream")[-1]
+    assert call["mirror_video_policy"] == expected_policy
+
+    rig = composed_rig(policy)
+    destination = target()
+    source = physical()
+    rig.capture.add_physical(source)
+    await start_virtual_composed(rig, destination)
+    await rig.manager.dispatch(ConfirmSwitch(
+        receiver_id=destination.receiver_id, confirmed=True,
+        request=StartRequest(mode=Mode.MIRROR, source=source),
+    ))
+    await rig.settle()
+    calls = rig.transport.journal.calls("transport.start_stream")
+    assert len(calls) == 2
+    assert calls[-1]["mirror_video_policy"] == expected_policy
+
+    for continuation in (RetryAudio, StartVideoOnly):
+        rig = composed_rig(policy)
+        destination = target()
+        source = physical()
+        rig.discovery.add_target(destination)
+        rig.capture.add_physical(source)
+        rig.audio.queue_result("check", Err(error=diagnostic(ErrorCode.audio_unavailable)))
+        await rig.manager.dispatch(Start(
+            receiver_id=destination.receiver_id,
+            request=StartRequest(
+                mode=Mode.MIRROR, source=source, audio=AudioPolicy(enabled=True),
+            ),
+        ))
+        await rig.settle()
+        assert rig.manager.snapshot(destination.receiver_id).phase is SessionPhase.AudioDecisionRequired
+        assert not rig.transport.journal.calls("transport.start_stream")
+        rig.audio.queue_result("check", Ok(value=None))
+        await rig.manager.dispatch(continuation(receiver_id=destination.receiver_id))
+        await rig.settle()
+        call = rig.transport.journal.calls("transport.start_stream")[-1]
+        assert call["mirror_video_policy"] == expected_policy
 
 
 @pytest.mark.asyncio

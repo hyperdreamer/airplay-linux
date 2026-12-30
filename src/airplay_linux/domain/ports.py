@@ -8,6 +8,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, TypeAlias
 from uuid import UUID
 
+from airplay_linux.domain.resources import MirrorVideoPolicy
+
 if TYPE_CHECKING:
     from airplay_linux.backend.contract import StatusReply
     from airplay_linux.process.procfs import TerminationEvidence
@@ -129,6 +131,7 @@ class TransportPort(Protocol):
         self, target: ReceiverTarget, source: CaptureSource | None,
         audio_policy: AudioPolicy, context: OperationContext, *,
         initial_volume: VolumeLevel | None = None,
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
     ) -> Result[StreamHandle]: ...
 
     async def submit_credential(

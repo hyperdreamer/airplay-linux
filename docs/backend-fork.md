@@ -1,4 +1,4 @@
-# Carrying source reporting and target audio control for `doubletake`
+# Carrying source reporting, target audio control and Mirror target resolution for `doubletake`
 
 ## Why we carry a patch
 
@@ -87,10 +87,101 @@ to PR-76 and requires the third local capability token before application activa
 - publishes optional per-stream `volume`, `volume_state` and `audio_closed` in full status replies,
   with no aggregate volume, connect receipt or receiver readback.
 
-The Python status decoder consumes exactly the six lowercase fields above and requires
-`has_position` to be the boolean `true`. Missing or false availability, malformed coordinates,
-uppercase legacy objects and partial objects refuse; no missing value becomes an origin.
-The typed `BackendSource` represents only complete geometry admitted by that decoder.
+`vendor/doubletake/0005-target-resolution.patch` (stacks on 0001+0002+0003+0004)
+
+- adds `--max-resolution WIDTHxHEIGHT` and `--attempt-id OPAQUE-ID` to capped connect parsing,
+  and `--attempt-id` plus `--resolution-failure-ack` to attempt-aware disconnect parsing;
+- advertises `target-resolution` as the fifth capability token;
+- fits the selected capture canvas inside the even maximum while preserving aspect ratio, and
+  uses the same maximum through refresh and codec fallback;
+- reports fitted `effective_width`/`effective_height` separately from encoded
+  `video_width`/`video_height`, with the Start attempt ID on each stream row;
+- reports terminal failures as `resolution_failures` entries with code
+  `resolution_unsupported`;
+- retains attempt-correlated disconnect outcomes and daemon-lifetime completion evidence so a
+  lost reply can be retried after a newer attempt starts.
+
+The target-resolution production changes are in `cmd/doubletake-ctl/main.go`,
+`cmd/doubletake/main.go`, `internal/airplay/client.go`, `internal/airplay/mirror.go`,
+`internal/airplay/mirror_hevc.go`, `internal/airplay/resolution.go`,
+`internal/airplay/video_codec.go`, `internal/daemon/daemon.go`,
+`internal/daemon/daemonclient/client.go` and `internal/daemon/resolution.go`. The patch's Go
+regressions are in `cmd/doubletake-ctl/resolution_test.go`,
+`internal/airplay/mirror_setup_test.go`, `internal/daemon/daemonclient/resolution_test.go` and
+`internal/daemon/resolution_test.go`.
+
+The exact third ctl table is:
+
+```text
+  status                              Show daemon state and all active streams
+  discover                            Discover AirPlay devices on the network
+  devices                             List cached discovered devices
+  connect [target] [--audio on|off] [--volume <0-100>] [--max-resolution WIDTHxHEIGHT] [--attempt-id OPAQUE-ID] [PIN-or-password]  Start mirroring (to target IP, or first free device)
+  volume <0-100> [target]             Set mirrored audio level (all streams, or only the given IP)
+  audio off [target]                  Close mirrored audio (all streams, or only the given IP)
+  pin <PIN-or-password>               Submit pairing credentials for a waiting device
+  disconnect [target] [--attempt-id OPAQUE-ID] [--resolution-failure-ack]  Stop mirroring (all streams, or only the given IP)
+  mute [target]                       Mute mirrored audio (all streams, or only the given IP)
+  unmute [target]                     Unmute mirrored audio (all streams, or only the given IP)
+```
+
+## Target-resolution patch provenance and offline proof
+
+The measured peeled base remains `e18f85d07f74a3b9d49f448762d28f3b7feb3938`. The immutable
+patch identities are:
+
+```text
+0001  622ecded534be335557b61332cd66d57cecfdea869abc00f5e58f6f75a84d687
+0002  0927e2d24abf63f413441a3a291c545288eb09e7b3dca102d3f328bb4b764dc7
+0003  482e7ec85940b35381686730ae248b491065bfc66d28ec449b62717e0d803567
+0004  d5d3359c93fcaf408e7495053de029194c47c193b5e1bf1a33d2466eafaae5c5
+0005  1a482e6e46f89391b50daabb17e96017d40993e8b402da7537ad5f677586f12b
+```
+
+The full advertisement is `capabilities-v1`, `status-source`, `status-source-complete`,
+`target-volume`, `target-resolution`, one token per line. The target-resolution table and token
+are independently recognized by the application. The private daemon receipt, endpoint, source,
+credential-service and trust authorities continue to come from production composition.
+
+`tests/backend/test_carried_source_patch.py::test_target_resolution_patch_executes_carried_contract`
+materializes the carried production declarations and runs the offline Go traces with `CGO_ENABLED=0`,
+`GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`, `GOWORK=off` and empty `GOFLAGS`. The traces
+cover landscape and portrait fitting, too-small and odd candidates, automatic identity sizing,
+refresh/fallback/Digest propagation, actual-size status publication, typed disconnect outcomes,
+wrong-attempt isolation, lost replies with a newer attempt, and cleanup timeout retry. This is
+producer proof and does not build or install a helper pair.
+
+`tests/backend/test_carried_source_patch.py::test_carried_help_and_advertisement_enable_capped_connect`
+builds the carried ctl main and the sender's exact flag-registration, parse and capability-output
+branch against the offline proof boundaries. It executes their help and advertisement, feeds those
+outputs to `features_from_help`, requires `target_resolution=True`, and checks the canonical capped
+connect argv. Default credential/socket paths use the existing test boundaries. Every help row and
+advertised token comes from the carried Go code.
+
+A fresh five-patch application to the measured base also built both full native executables offline
+with Go 1.27.3, `CGO_ENABLED=1`, GStreamer 1.28.9, the local module cache, `GOPROXY=off`,
+`GOSUMDB=off`, `GOTOOLCHAIN=local`, `GOWORK=off` and empty `GOFLAGS`. Each ordered patch passed
+`git apply --check --whitespace=error-all` before application. Actual sender help, five-token output
+and ctl help yielded `target_resolution=True`. The generated capped argv executed successfully
+against a test-owned Unix socket and serialized the exact target, maximum and Start ID. Build and
+recognition evidence is retained in `/tmp/ap-t13-fix-evidence`.
+
+```text
+doubletake      65224f496a840c2db220324dcbcf70394eb631ab9365914b133b6c78ac287103
+doubletake-ctl  2ff4d5c8b0242adb58421915047b7bac10032b9bba0f62bb067cd8eec25cb697
+```
+
+| Evidence category | Recorded status |
+| --- | --- |
+| Offline producer proof | Patch 0005 Go traces and executable help-to-capability regression passed |
+| Prepared pair | Five-patch native pair built with executable help, advertisement and private-socket argv verification at `/tmp/ap-t13-fix-evidence/green` |
+| Installed pair | The dated `/home/bin` pair below contains four tokens and patches 0001–0004 |
+| Live observation | Target-resolution receiver acceptance remains unobserved |
+
+The Python status decoder consumes the six lowercase source fields above and requires
+`has_position` to be the boolean `true`. It also decodes attempt identity, terminal resolution
+failures, effective fitted size and actual encoded size independently. Missing or malformed
+encoded dimensions remain absent and cannot establish capped readiness.
 
 ## Mandatory offline producer proof
 

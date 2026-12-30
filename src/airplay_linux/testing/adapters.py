@@ -57,6 +57,7 @@ from airplay_linux.domain.resources import (
     Diagnostic,
     Err,
     ErrorCode,
+    MirrorVideoPolicy,
     Ok,
     PhysicalMonitorSource,
     RecoveryAction,
@@ -504,13 +505,16 @@ class FakeTransport(_Scripted, _EventSource):
 
     async def start_stream(
         self, target: ReceiverTarget, source: resources.CaptureSource | None,
-        audio_policy: AudioPolicy, context: OperationContext, *, initial_volume: VolumeLevel | None = None,
+        audio_policy: AudioPolicy, context: OperationContext, *,
+        initial_volume: VolumeLevel | None = None,
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
     ) -> Result[StreamHandle]:
         if initial_volume is not None and type(initial_volume) is not VolumeLevel:
             return _failure(ErrorCode.invalid_input, "Invalid initial volume")
         self._record(
             "start_stream", target=target, source=source, initial_volume=initial_volume,
             audio_policy=audio_policy, context=context,
+            mirror_video_policy=mirror_video_policy,
         )
         if not self._fresh(target):
             return _failure(ErrorCode.stale_target, "Receiver endpoint is no longer current")

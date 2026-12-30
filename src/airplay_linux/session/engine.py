@@ -86,6 +86,7 @@ from airplay_linux.domain.resources import (
     Err,
     ErrorCode,
     IntentStage,
+    MirrorVideoPolicy,
     Mode,
     Ok,
     PhysicalMonitorSource,
@@ -141,6 +142,11 @@ class ManagerDeps:
     capabilities: Callable[[], CapabilityReport]
     restart_daemon: Callable[[], Awaitable[Result[DaemonRecord]]]
     credential_recovery: CredentialRecoveryCoordinator | None = None
+    mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy()
+
+    def __post_init__(self) -> None:
+        if type(self.mirror_video_policy) is not MirrorVideoPolicy:
+            raise TypeError("mirror_video_policy must be a MirrorVideoPolicy")
 
 
 @dataclass
@@ -186,6 +192,8 @@ class SessionContext:
         self.dismissed_credential_prompt_id = None
         self.credential_settlements: dict[OperationId, CredentialSubmissionSettlement] = {}
         self.credential_dismissals: dict[object, list[EffectEvent]] = {}
+        self._mirror_ready_by_lease: dict[LeaseId, StreamHandle] = {}
+        self._mirror_start_handle: StreamHandle | None = None
 
     @property
     def state(self) -> SessionSnapshot:
@@ -208,6 +216,33 @@ class SessionContext:
                 changes["audio_operation_id"],
             )
         next_state = replace(self.state, **changes)
+        authority_changed = any(
+            getattr(next_state, name) != getattr(self.state, name)
+            for name in (
+                "operation_id", "session_generation", "trust_generation", "target",
+                "transport_lease_id", "mode",
+            )
+        )
+        lease_retired = (
+            authority_changed
+            or (self.state.stream is not None and next_state.stream is None)
+            or (next_state.stream is not None and self.state.stream is not None
+                and next_state.stream.daemon_instance_uuid != self.state.stream.daemon_instance_uuid)
+            or (next_state.cleanup_pending and not self.state.cleanup_pending)
+            or (next_state.transport != self.state.transport and next_state.transport in (
+                TransportState.Idle, TransportState.Stopping, TransportState.Reconnecting, TransportState.Failed,
+            ))
+        )
+        if lease_retired:
+            self._mirror_ready_by_lease.clear()
+            for run in getattr(self, "_credential_runs", {}).values():
+                run.streaming_observed_at = None
+                run.verified_ready = None
+                run.cancel_report_timer()
+            if authority_changed:
+                self._mirror_start_handle = None
+            if self.state.mode is Mode.MIRROR or next_state.mode is Mode.MIRROR:
+                next_state = replace(next_state, mirror_video_size=None)
         next_state = replace(next_state, phase=derive_phase(next_state))
         self.__state = next_state
         self._manager._changed(self.state)
@@ -328,7 +363,10 @@ class SessionContext:
             self.enqueue(
                 TimerEvent(
                     receiver_id=self.state.receiver_id,
-                    kind=cast(Literal["reconnect", "pairing_expiry", "cleanup_deadline", "local_retry"], kind),
+                    kind=cast(Literal[
+                        "reconnect", "pairing_expiry", "cleanup_deadline", "local_retry",
+                        "credential_report_deadline",
+                    ], kind),
                     context=context,
                 )
             )
@@ -605,6 +643,26 @@ class SessionManager:
                         state, message, context.credential_request,
                     )
                 return (route, message) if accepted else None
+            if (
+                state.mode is Mode.MIRROR and state.stream is None
+                and message.kind in (TransportEventKind.ready, TransportEventKind.failed)
+            ):
+                start = next((
+                    effect for effect in (*self._effects.values(), *self._completed_effects.values())
+                    if effect.receiver_id == state.receiver_id and effect.name == "transport_start"
+                    and effect.operation_id == state.operation_id and effect.acquisition
+                ), None)
+                candidate = replace(state, stream=message.stream)
+                request = context.credential_request
+                accepted = (
+                    start is not None and state.intent_active and state.online and not state.cleanup_pending
+                    and self._context_current(state, message.context)
+                    and message.context.trust_generation == state.trust_generation
+                    and message.context == start.context
+                    and accept_transport(candidate, message)
+                    and (request is None or request.daemon_instance_uuid == message.daemon_instance_uuid)
+                )
+                return (route, message) if accepted else None
             if not accept_transport(state, message):
                 if message.kind is TransportEventKind.stopped and accept_cleanup(owned, message):
                     return Route.cleanup, message
@@ -843,8 +901,11 @@ class SessionManager:
             return False
         if isinstance(resource, StreamHandle):
             current = state.stream
+            request = self._contexts[state.receiver_id].credential_request
             return (
-                resource.receiver_id == state.receiver_id
+                (request is None or request.start_operation_id != effect.operation_id
+                 or resource.daemon_instance_uuid == request.daemon_instance_uuid)
+                and resource.receiver_id == state.receiver_id
                 and resource.lease_id == effect.context.transport_lease_id
                 and resource.start_operation_id == effect.operation_id
                 and resource.endpoint_generation == effect.context.endpoint_generation

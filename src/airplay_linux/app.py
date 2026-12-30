@@ -17,8 +17,30 @@ import asyncio
 import sys
 from collections.abc import Sequence
 
-from airplay_linux.domain.resources import Err
+from airplay_linux.domain.resources import Err, MirrorVideoPolicy, Size
 from airplay_linux.runtime import RuntimeConfig, build_runtime
+
+
+_MIRROR_MAXIMUM_ERROR = (
+    "mirror maximum resolution must be WIDTHxHEIGHT with even dimensions from 2 to 16384"
+)
+
+
+def _parse_mirror_max_resolution(value: str) -> MirrorVideoPolicy:
+    if type(value) is not str:
+        raise argparse.ArgumentTypeError(_MIRROR_MAXIMUM_ERROR)
+    parts = value.split("x")
+    if len(parts) != 2 or any(
+        not part or len(part) > 19 or not part.isascii() or not part.isdecimal()
+        for part in parts
+    ):
+        raise argparse.ArgumentTypeError(_MIRROR_MAXIMUM_ERROR)
+    try:
+        width, height = (int(part, 10) for part in parts)
+        policy = MirrorVideoPolicy(max_size=Size(width=width, height=height))
+    except (TypeError, ValueError, OverflowError):
+        raise argparse.ArgumentTypeError(_MIRROR_MAXIMUM_ERROR) from None
+    return policy
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -45,6 +67,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="probe desktop, audio and backend capabilities, then exit",
     )
+    parser.add_argument(
+        "--mirror-max-resolution",
+        dest="mirror_max_resolution",
+        type=_parse_mirror_max_resolution,
+        default=MirrorVideoPolicy(),
+        help=(
+            "maximum encoded Mirror canvas WIDTHxHEIGHT for every Mirror session in this "
+            "instance (default: receiver negotiation)"
+        ),
+    )
     parser.add_argument("--state-root", type=str, default=None, help="override the metadata root")
     parser.add_argument("--runtime-root", type=str, default=None, help="override the runtime root")
     return parser.parse_args(argv)
@@ -55,7 +87,9 @@ def _roots(args: argparse.Namespace) -> RuntimeConfig:
 
     state = Path(args.state_root) if args.state_root else _default_state_root()
     runtime = Path(args.runtime_root) if args.runtime_root else _default_runtime_root()
-    return RuntimeConfig(state_root=state, runtime_root=runtime)
+    return RuntimeConfig(
+        state_root=state, runtime_root=runtime, mirror_video_policy=args.mirror_max_resolution,
+    )
 
 
 def _default_state_root():

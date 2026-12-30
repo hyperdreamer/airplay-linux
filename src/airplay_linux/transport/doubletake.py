@@ -1,9 +1,8 @@
 """Concurrent, target-bound transport and the application's sole pairing authority.
 
-The published control surface addresses targets, not wire stream IDs. Handles
-therefore carry a local request correlation ID; it is never sent as an invented
-backend field. Unsolicited backend notices lack that correlation and cannot
-supply stream state. Only exact request replies and owned daemon exits do so.
+Capped Mirror starts correlate the control protocol with the original Start ID.
+Auto handles retain their local request correlation. Unsolicited backend notices
+cannot supply stream state. Exact request replies and owned daemon exits do so.
 """
 
 from __future__ import annotations
@@ -16,15 +15,15 @@ from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from airplay_linux.backend.contract import (
-    AckReply, BackendFeatures, BackendReply, CredentialDispatchFailure,
-    CredentialSubmissionReply, StatusReply,
+    AckReply, BackendFeatures, BackendReply, BackendStream, CredentialDispatchFailure,
+    CredentialSubmissionReply, DisconnectReply, ResolutionFailure, StatusReply,
 )
 from airplay_linux.capture.source import (
     SourceObservation, SourceRefusal, SourceVerificationRefusal,
 )
 from airplay_linux.backend.control import (
     BackendControl, BackendOperation, BackendPayload, ConnectPayload, CredentialPayload,
-    EmptyPayload, Handshake, ModesPayload, MutePayload, OwnershipProof,
+    DisconnectPayload, EmptyPayload, Handshake, ModesPayload, MutePayload, OwnershipProof,
     requires_dispatch_fence, VolumePayload, AudioGatePayload,
 )
 from airplay_linux.diagnostics import diagnostic
@@ -46,8 +45,8 @@ from airplay_linux.domain.relay import (
     CredentialRequest, NoReply, PendingStartCleanupOwner, RelayStartOptions, Submitted,
 )
 from airplay_linux.domain.resources import (
-    AudioPolicy, AudioState, CaptureSource, Err, ErrorCode, Ok,
-    PhysicalMonitorSource, ReceiverCapabilities, Result, VirtualOutputSource, VolumeLevel,
+    AudioPolicy, AudioState, CaptureSource, Err, ErrorCode, MirrorVideoPolicy, Ok,
+    PhysicalMonitorSource, ReceiverCapabilities, Result, Size, VirtualOutputSource, VolumeLevel,
 )
 from airplay_linux.process.daemon_registry import DaemonNotice, DaemonRegistry
 from airplay_linux.trust.coordinator import PairingCoordinator
@@ -227,6 +226,12 @@ class _Stream:
     audio_policy: AudioPolicy
     lease: LeaseId
     audio: AudioState
+    mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy()
+    attempt_id: str | None = None
+    readiness_observation: BackendStream | None = None
+    verification_deadline: float | None = None
+    verification_realtime_deadline: float | None = None
+    resolution_error: Err | None = None
     daemon: _Daemon | None = None
     handle: StreamHandle | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -357,6 +362,38 @@ class _PairingCredentials:
     async def mark_invalid(self, receiver_id):
         # Local invalidation must still run when the endpoint or daemon is gone.
         return await self._store.mark_invalid(receiver_id)
+
+
+@dataclass(frozen=True, kw_only=True)
+class TargetObservation:
+    exact_rows: tuple[BackendStream, ...]
+    matching_failures: tuple[ResolutionFailure, ...]
+    same_target_stale_rows: tuple[BackendStream, ...]
+    foreign_rows: tuple[BackendStream, ...]
+
+
+def select_target_observation(
+    status: StatusReply, target: str, attempt_id: str | None,
+) -> TargetObservation:
+    rows = tuple(item for item in status.streams if item.target == target)
+    if attempt_id is None:
+        return TargetObservation(
+            exact_rows=rows,
+            matching_failures=(),
+            same_target_stale_rows=(),
+            foreign_rows=tuple(item for item in status.streams if item.target != target),
+        )
+    exact_rows = tuple(item for item in rows if item.attempt_id == attempt_id)
+    stale_rows = tuple(item for item in rows if item.attempt_id not in (None, attempt_id))
+    return TargetObservation(
+        exact_rows=exact_rows,
+        matching_failures=tuple(
+            item for item in status.resolution_failures
+            if item.target == target and item.attempt_id == attempt_id
+        ),
+        same_target_stale_rows=stale_rows,
+        foreign_rows=tuple(item for item in status.streams if item.target != target),
+    )
 
 
 class DoubleTakeTransport:
@@ -748,10 +785,28 @@ class DoubleTakeTransport:
 
     async def start_stream(
         self, target: ReceiverTarget, source: CaptureSource | None,
-        audio_policy: AudioPolicy, context: OperationContext, *, initial_volume: VolumeLevel | None = None,
+        audio_policy: AudioPolicy, context: OperationContext, *,
+        initial_volume: VolumeLevel | None = None,
+        mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy(),
     ) -> Result[StreamHandle]:
         if initial_volume is not None and type(initial_volume) is not VolumeLevel:
             return _failure(ErrorCode.invalid_input)
+        if type(mirror_video_policy) is not MirrorVideoPolicy:
+            return _failure(ErrorCode.invalid_input)
+        maximum = mirror_video_policy.max_size
+        if maximum is not None:
+            if type(maximum) is not Size:
+                return _failure(ErrorCode.invalid_input)
+            try:
+                MirrorVideoPolicy(max_size=Size(
+                    width=maximum.width, height=maximum.height,
+                ))
+            except (AttributeError, TypeError, ValueError):
+                return _failure(ErrorCode.invalid_input)
+            if isinstance(source, VirtualOutputSource):
+                return _failure(ErrorCode.invalid_input)
+            if not self._features.target_resolution:
+                return _failure(ErrorCode.unsupported_operation)
         checked = self._current(target, context)
         if isinstance(checked, Err):
             return checked
@@ -781,6 +836,8 @@ class DoubleTakeTransport:
         stream = _Stream(
             target=target, context=replace(context, transport_lease_id=lease), source=source,
             audio_policy=audio_policy, lease=lease, initial_volume=initial_volume,
+            mirror_video_policy=mirror_video_policy,
+            attempt_id=str(context.operation_id) if mirror_video_policy.max_size is not None else None,
             audio_closed=self._features.target_volume and not audio_policy.enabled,
             audio=AudioState.Starting if audio_policy.enabled else AudioState.Disabled,
         )
@@ -812,7 +869,9 @@ class DoubleTakeTransport:
             self._retired.pop(stream.handle, None)
         stream.released = True
 
-    async def _verify_reported_source(self, stream: _Stream) -> Result[None]:
+    async def _verify_reported_source(
+        self, stream: _Stream,
+    ) -> Result[BackendStream | None]:
         verifier = self._source_verifier
         if verifier is None:
             return Ok(value=None)
@@ -860,10 +919,9 @@ class DoubleTakeTransport:
 
     def _observe_credential_request(self, stream: _Stream, status: StatusReply) -> bool:
         """Publish the first exact target-row credential request, if any."""
-        matches = tuple(
-            item for item in status.streams
-            if item.target == stream.target.canonical_host
-        )
+        matches = select_target_observation(
+            status, stream.target.canonical_host, stream.attempt_id,
+        ).exact_rows
         matching = (
             matches[0]
             if len(matches) == 1 and matches[0].state == "pin_required"
@@ -895,6 +953,8 @@ class DoubleTakeTransport:
                     initial_volume=(
                         stream.initial_volume if stream.audio_policy.enabled else None
                     ),
+                    mirror_video_policy=stream.mirror_video_policy,
+                    attempt_id=stream.attempt_id,
                 )
                 request = CredentialRequest(
                     receiver_id=stream.target.receiver_id,
@@ -930,7 +990,244 @@ class DoubleTakeTransport:
             return _failure(code)
         return result
 
-    async def _await_connecting_stream(self, stream: _Stream) -> Result[None]:
+    def _readiness_current(
+        self, stream: _Stream, daemon: _Daemon, context: OperationContext,
+    ) -> Err | None:
+        if stream.readiness_stop.is_set():
+            stream.handoff_requested = True
+        if stream.abandoned or stream.released or stream.handoff_requested or stream.handoff_claimed:
+            return _failure(ErrorCode.stale_event)
+        checked = self._current(stream.target, context)
+        if isinstance(checked, Err):
+            return checked
+        handle = stream.handle
+        if (
+            stream.context != context
+            or self._streams.get(stream.lease) is not stream
+            or context.transport_lease_id != stream.lease
+            or stream.daemon is not daemon
+            or not daemon.alive or not daemon.authenticated
+            or self._daemons.get(daemon.record.instance_uuid) is not daemon
+            or handle is None
+            or handle.receiver_id != stream.target.receiver_id
+            or handle.endpoint_generation != stream.target.endpoint_generation
+            or handle.endpoint_fingerprint != stream.target.endpoint_fingerprint
+            or handle.lease_id != stream.lease
+            or handle.start_operation_id != context.operation_id
+            or handle.daemon_instance_uuid != daemon.record.instance_uuid
+            or stream.attempt_id != str(context.operation_id)
+        ):
+            return _failure(ErrorCode.stale_event)
+        fence = self._fences.get(stream.target.receiver_id)
+        if fence is None or (
+            fence.endpoint_fingerprint != stream.target.endpoint_fingerprint
+            or fence.endpoint_generation != context.endpoint_generation
+            or fence.session_generation != context.session_generation
+            or fence.trust_generation != (context.trust_generation or 0)
+        ):
+            return _failure(ErrorCode.stale_event)
+        if self._trust_blocked(stream.target):
+            return _failure(ErrorCode.trust_cleanup_required)
+        return None
+
+    @staticmethod
+    def _resolution_refusal(stream: _Stream) -> Err:
+        if stream.resolution_error is None:
+            stream.resolution_error = _failure(ErrorCode.unsupported_mode)
+        return stream.resolution_error
+
+    def _select_readiness_row(
+        self, stream: _Stream, status: StatusReply,
+    ) -> Result[BackendStream | None]:
+        selection = select_target_observation(status, stream.target.canonical_host, stream.attempt_id)
+        if selection.matching_failures:
+            return _failure(ErrorCode.unsupported_mode)
+        if len(selection.exact_rows) > 1:
+            return _failure(ErrorCode.unsupported_mode)
+        if selection.exact_rows:
+            return Ok(value=selection.exact_rows[0])
+        if selection.same_target_stale_rows:
+            return _failure(ErrorCode.unsupported_mode)
+        return Ok(value=None)
+
+    def _readiness_remaining(self, stream: _Stream, deadline: float) -> float:
+        remaining = deadline - self._clock.now()
+        if stream.verification_realtime_deadline is not None:
+            remaining = min(
+                remaining, stream.verification_realtime_deadline - asyncio.get_running_loop().time(),
+            )
+        return remaining
+
+    async def _await_readiness_operation(
+        self, stream: _Stream, operation: Callable[[], Awaitable],
+        deadline: float, code: ErrorCode,
+    ):
+        daemon, context = stream.daemon, stream.context
+        checked = self._readiness_current(stream, daemon, context)
+        if isinstance(checked, Err):
+            return checked
+        remaining = self._readiness_remaining(stream, deadline)
+        if remaining <= 0:
+            return _failure(code)
+        loop = asyncio.get_running_loop()
+        expired = loop.create_future()
+
+        def expire():
+            if not expired.done():
+                expired.set_result(None)
+
+        scheduled = self._scheduler.call_at(deadline, expire)
+        realtime = loop.call_later(remaining, expire)
+        task = self._spawn(operation())
+        stopped = asyncio.create_task(stream.readiness_stop.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (task, stopped, expired), return_when=asyncio.FIRST_COMPLETED,
+            )
+            checked = self._readiness_current(stream, daemon, context)
+            if isinstance(checked, Err):
+                return checked
+            if expired in done or self._readiness_remaining(stream, deadline) <= 0:
+                return _failure(code)
+            return task.result()
+        finally:
+            scheduled.cancel()
+            realtime.cancel()
+            expired.cancel()
+            stopped.cancel()
+            if not task.done():
+                task.cancel()
+            # _spawn observes eventual settlement. A cancelled read or verifier
+            # can delay its return, so it cannot own the acquisition's deadline.
+            await asyncio.gather(stopped, return_exceptions=True)
+
+    async def _await_connecting_stream(self, stream: _Stream) -> Result[BackendStream]:
+        if stream.attempt_id is None:
+            return await self._await_auto_connecting_stream(stream)
+        daemon, context = stream.daemon, stream.context
+        accepted = self._clock.now() + CONNECT_STREAMING_TIMEOUT
+        permission = self._clock.now() + PERMISSION_WAIT_TIMEOUT
+        handshake: float | None = None
+        applied_pause = 0.0
+        seen = False
+        failures = 0
+        loop = asyncio.get_running_loop()
+        while True:
+            checked = self._readiness_current(stream, daemon, context)
+            if isinstance(checked, Err):
+                return checked
+            now = self._clock.now()
+            paused = stream.readiness_pause_total
+            if stream.readiness_paused_at is not None:
+                paused += now - stream.readiness_paused_at
+            pause_delta = paused - applied_pause
+            permission += pause_delta
+            if handshake is not None:
+                handshake += pause_delta
+            applied_pause = paused
+            if stream.verification_deadline is not None:
+                deadline = stream.verification_deadline
+            elif stream.readiness_paused_at is not None:
+                deadline = now + CONTROL_TIMEOUT
+            else:
+                deadline = permission if seen else accepted
+                if handshake is not None:
+                    deadline = min(deadline, handshake)
+            if self._readiness_remaining(stream, deadline) <= 0:
+                return self._resolution_refusal(stream)
+            status = await self._await_readiness_operation(
+                stream, lambda: self._read_status(daemon, code=ErrorCode.unsupported_source),
+                min(deadline, now + CONTROL_TIMEOUT), ErrorCode.unsupported_source,
+            )
+            checked = self._readiness_current(stream, daemon, context)
+            if isinstance(checked, Err):
+                return checked
+            if self._readiness_remaining(stream, deadline) <= 0:
+                return self._resolution_refusal(stream)
+            selected_row = None
+            if isinstance(status, Err):
+                failures += 1
+                if failures >= STATUS_FAILURE_BUDGET:
+                    return status
+            else:
+                failures = 0
+                selected = self._select_readiness_row(stream, status.value)
+                if isinstance(selected, Err):
+                    return self._resolution_refusal(stream)
+                selected_row = selected.value
+                self._observe_credential_request(stream, status.value)
+            checked = self._readiness_current(stream, daemon, context)
+            if isinstance(checked, Err):
+                return checked
+            if selected_row is not None:
+                seen = True
+                now = self._clock.now()
+                if selected_row.state == "streaming":
+                    if stream.verification_deadline is None:
+                        stream.verification_deadline = now + SOURCE_TIMEOUT
+                        stream.verification_realtime_deadline = loop.time() + SOURCE_TIMEOUT
+                    deadline = stream.verification_deadline
+                    size = selected_row.video_size
+                    maximum = stream.mirror_video_policy.max_size
+                    if size is not None:
+                        if size.width > maximum.width or size.height > maximum.height:
+                            return self._resolution_refusal(stream)
+                        verifier = self._source_verifier
+                        if verifier is None:
+                            return Ok(value=selected_row)
+                        if self._features.source_reporting_complete is not True:
+                            return self._resolution_refusal(stream)
+                        requested = (
+                            stream.source.connector
+                            if isinstance(stream.source, PhysicalMonitorSource) else None
+                        )
+                        verified = await self._await_readiness_operation(
+                            stream,
+                            lambda: _safe_source_verification(verifier.verify(requested, selected_row.source)),
+                            deadline, ErrorCode.unsupported_mode,
+                        )
+                        checked = self._readiness_current(stream, daemon, context)
+                        if isinstance(checked, Err):
+                            return checked
+                        if self._readiness_remaining(stream, deadline) <= 0:
+                            return self._resolution_refusal(stream)
+                        if isinstance(verified, SourceVerificationRefusal) and (
+                            verified.observation.reason is SourceRefusal.MISSING_SOURCE
+                        ):
+                            pass
+                        elif isinstance(verified, Err):
+                            return verified
+                        else:
+                            observation = verified.value
+                            if isinstance(observation, SourceObservation):
+                                if not observation.accepted or observation.reported != selected_row.source:
+                                    return self._resolution_refusal(stream)
+                                stream.source_observation = observation
+                            return Ok(value=selected_row)
+                elif selected_row.source is not None and handshake is None:
+                    handshake = now + CONNECT_STREAMING_TIMEOUT
+            # A non-certifying sample cannot replace the shared verification
+            # deadline or erase a handshake budget established by an exact row.
+            wake = loop.create_future()
+
+            def tick():
+                if not wake.done():
+                    wake.set_result(None)
+
+            poll_at = min(self._clock.now() + SOURCE_POLL_INTERVAL, deadline)
+            scheduled = self._scheduler.call_at(poll_at, tick)
+            realtime = loop.call_later(max(0.0, self._readiness_remaining(stream, poll_at)), tick)
+            stopped = asyncio.create_task(stream.readiness_stop.wait())
+            try:
+                await asyncio.wait((wake, stopped), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                scheduled.cancel()
+                realtime.cancel()
+                wake.cancel()
+                stopped.cancel()
+                await asyncio.gather(stopped, return_exceptions=True)
+
+    async def _await_auto_connecting_stream(self, stream: _Stream) -> Result[BackendStream]:
         """Wait for an accepted ``connect`` to reach streaming evidence.
 
         A ``connecting`` acknowledgement is progress: the backend is still
@@ -994,7 +1291,7 @@ class DoubleTakeTransport:
                 else:
                     seen = seen or bool(matches)
                 if len(matches) == 1 and matches[0].state == "streaming":
-                    return Ok(value=None)
+                    return Ok(value=matches[0])
             # The backend publishes a connecting stream before it has a capture
             # source: that is the desktop's permission prompt, and a human may
             # take minutes to answer it. Once the stream carries a source, only
@@ -1057,46 +1354,99 @@ class DoubleTakeTransport:
             ErrorCode.unsupported_source,
         )
 
-    async def _claim_streaming_readiness(self, stream: _Stream) -> Err | None:
-        """Publish the ready event from local evidence, or return the refusal."""
-        if stream.readiness_stop.is_set() or stream.handoff_requested:
-            return _failure(ErrorCode.stale_event)
-        source_checked = (
-            Ok(value=None)
-            if isinstance(stream.source, VirtualOutputSource)
-            else await self._verify_reported_source(stream)
-        )
-        checked = self._current(stream.target, stream.context)
-        if isinstance(source_checked, Err):
-            return source_checked
-        if stream.readiness_stop.is_set() or stream.handoff_requested:
-            return _failure(ErrorCode.stale_event)
-        if isinstance(checked, Err):
-            return checked
-        if stream.readiness_stop.is_set() or stream.handoff_requested:
-            return _failure(ErrorCode.stale_event)
-        if stream.abandoned or not stream.daemon.alive:
-            return _failure(ErrorCode.stale_event)
-        stream.ready = True
-        observation = stream.source_observation
+    async def _claim_streaming_readiness(
+        self, stream: _Stream, observation: BackendStream | None = None,
+    ) -> Err | None:
+        """Publish the final handle and ready event from current evidence."""
+        capped = stream.attempt_id is not None
+        if capped:
+            checked = self._readiness_current(stream, stream.daemon, stream.context)
+            if isinstance(checked, Err):
+                return checked
+            selected_row = observation
+            if (
+                selected_row is None
+                or selected_row.target != stream.target.canonical_host
+                or selected_row.attempt_id != stream.attempt_id
+                or selected_row.state != "streaming"
+                or stream.verification_deadline is None
+                or stream.verification_realtime_deadline is None
+                or selected_row.video_size is None
+                or selected_row.video_size.width > stream.mirror_video_policy.max_size.width
+                or selected_row.video_size.height > stream.mirror_video_policy.max_size.height
+            ):
+                return self._resolution_refusal(stream)
+            source_observation = stream.source_observation
+            if self._source_verifier is not None and (
+                self._features.source_reporting_complete is not True
+                or selected_row.source is None
+                or (
+                    source_observation is not None
+                    and (
+                        not source_observation.accepted
+                        or source_observation.reported != selected_row.source
+                        or source_observation.matched_connector is None
+                    )
+                )
+            ):
+                return self._resolution_refusal(stream)
+        else:
+            if stream.readiness_stop.is_set() or stream.handoff_requested:
+                return _failure(ErrorCode.stale_event)
+            source_checked = (
+                Ok(value=None)
+                if isinstance(stream.source, VirtualOutputSource)
+                else await self._verify_reported_source(stream)
+            )
+            checked = self._current(stream.target, stream.context)
+            if isinstance(source_checked, Err):
+                return source_checked
+            if isinstance(checked, Err):
+                return checked
+            if stream.readiness_stop.is_set() or stream.handoff_requested:
+                return _failure(ErrorCode.stale_event)
+            if stream.abandoned or not stream.daemon.alive:
+                return _failure(ErrorCode.stale_event)
+            final_observation = observation
+            if isinstance(source_checked, Ok) and source_checked.value is not None:
+                final_observation = source_checked.value
+            if final_observation is not None:
+                stream.handle = replace(
+                    stream.handle, video_size=final_observation.video_size,
+                )
+        source_observation = stream.source_observation
         payload = EventEmpty()
         if (
-            observation is not None
-            and observation.matched_connector is not None
-            and observation.reported is not None
+            source_observation is not None
+            and source_observation.matched_connector is not None
+            and source_observation.reported is not None
         ):
             payload = SourceVerificationPayload(
-                connector=observation.matched_connector,
-                source_type=observation.reported.type,
-                width=observation.reported.width,
-                height=observation.reported.height,
-                x=observation.reported.x,
-                y=observation.reported.y,
+                connector=source_observation.matched_connector,
+                source_type=source_observation.reported.type,
+                width=source_observation.reported.width,
+                height=source_observation.reported.height,
+                x=source_observation.reported.x,
+                y=source_observation.reported.y,
             )
-        self._emit(stream, TransportEventKind.ready, payload)
+            stream.handle = replace(
+                stream.handle, source_connector=source_observation.matched_connector,
+            )
+        if capped:
+            if self._readiness_remaining(stream, stream.verification_deadline) <= 0:
+                return self._resolution_refusal(stream)
+            stream.readiness_observation = selected_row
+            stream.handle = replace(stream.handle, video_size=selected_row.video_size)
+            stream.ready = True
+            self._emit(stream, TransportEventKind.ready, payload)
+        else:
+            stream.ready = True
+            self._emit(stream, TransportEventKind.ready, payload)
         return None
 
-    async def _poll_reported_source(self, stream: _Stream, deadline: float) -> Result[None]:
+    async def _poll_reported_source(
+        self, stream: _Stream, deadline: float,
+    ) -> Result[BackendStream | None]:
         loop = asyncio.get_running_loop()
         last_missing_source: SourceVerificationRefusal | None = None
         while self._clock.now() < deadline:
@@ -1149,7 +1499,7 @@ class DoubleTakeTransport:
                             stream.handle = replace(
                                 stream.handle, source_connector=observation.matched_connector,
                             )
-                        return verified
+                        return Ok(value=matches[0])
             # Every read shares the same absolute deadline; incomplete or foreign
             # observations cannot extend it or certify the requested connector.
             wake = loop.create_future()
@@ -1193,13 +1543,19 @@ class DoubleTakeTransport:
             # release: disconnecting ahead of a late connect is not cleanup.
             result = await self._request(
                 stream.daemon, BackendOperation.connect, stream.target,
-                ConnectPayload(audio=stream.audio_policy,
-                               initial_volume=stream.initial_volume if stream.audio_policy.enabled else None)
-                if self._features.target_volume else ConnectPayload(), stream.context,
+                ConnectPayload(
+                    audio=stream.audio_policy if self._features.target_volume else None,
+                    initial_volume=(
+                        stream.initial_volume
+                        if self._features.target_volume and stream.audio_policy.enabled else None
+                    ),
+                    max_resolution=stream.mirror_video_policy.max_size,
+                    attempt_id=stream.attempt_id,
+                ), stream.context,
             )
             if not connected.done():
                 connected.set_result(None)
-            if isinstance(result, Err) and result.error.code in (
+            if stream.attempt_id is None and isinstance(result, Err) and result.error.code in (
                 ErrorCode.receiver_rejected, ErrorCode.unsupported_source,
                 ErrorCode.unsupported_operation,
             ):
@@ -1211,33 +1567,19 @@ class DoubleTakeTransport:
                     # Preserve the virtual acquisition contract: the caller owns
                     # this handle while waiting for a separate readiness event.
                     return Ok(value=stream.handle)
-                if (
-                    self._features.credential_relay
-                    and result.value.state in ("connecting", "pin_required", "streaming")
-                    and not isinstance(stream.source, VirtualOutputSource)
-                ):
-                    # The aggregate acknowledgement is progress even when it
-                    # says streaming. Route B readiness requires one exact
-                    # target-row observation before it can publish ready.
-                    waited = await self._await_connecting_stream(stream)
-                    claimed = (
-                        waited if isinstance(waited, Err)
-                        else await self._claim_streaming_readiness(stream)
+                if not isinstance(stream.source, VirtualOutputSource) and (
+                    result.value.state in ("connecting", "pin_required")
+                    or (
+                        result.value.state == "streaming"
+                        and (stream.attempt_id is not None or self._features.credential_relay)
                     )
-                    if not isinstance(claimed, Err) and not stream.handoff_requested:
-                        return Ok(value=stream.handle)
-                    failure = claimed if isinstance(claimed, Err) else _failure(ErrorCode.stale_event)
-                elif result.value.state in ("connecting", "pin_required") and not isinstance(
-                    stream.source, VirtualOutputSource
                 ):
-                    # The backend accepts ``connect`` before its handshake and
-                    # capture preparation finish, so this ack is progress. Any
-                    # readiness claim still needs the daemon's own status to
-                    # report exactly this target streaming, within one budget.
+                    # The acknowledgement accepts connect. Readiness belongs to
+                    # a current row, correlated with the Start for capped Mirror.
                     waited = await self._await_connecting_stream(stream)
                     claimed = (
                         waited if isinstance(waited, Err)
-                        else await self._claim_streaming_readiness(stream)
+                        else await self._claim_streaming_readiness(stream, waited.value)
                     )
                     if not isinstance(claimed, Err) and not stream.handoff_requested:
                         return Ok(value=stream.handle)
@@ -1330,6 +1672,11 @@ class DoubleTakeTransport:
         if not self._features.credential_relay:
             return _failure(ErrorCode.unsupported_operation)
         start_options = stream.credential_request.start_options
+        if (
+            start_options.mirror_video_policy != stream.mirror_video_policy
+            or start_options.attempt_id != stream.attempt_id
+        ):
+            return _failure(ErrorCode.stale_event)
         if not start_options.target_volume_proven and (
             not stream.audio_policy.enabled or stream.initial_volume is not None
         ):
@@ -1346,6 +1693,8 @@ class DoubleTakeTransport:
             initial_volume=(
                 start_options.initial_volume if start_options.target_volume_proven else None
             ),
+            max_resolution=stream.mirror_video_policy.max_size,
+            attempt_id=stream.attempt_id,
         )
         try:
             result = await submitter(
@@ -1691,13 +2040,50 @@ class DoubleTakeTransport:
                 return Ok(value=None)
             if stream.daemon is None or not stream.daemon.alive:
                 return _failure(ErrorCode.cleanup_timeout)
+            daemon, handle, attempt_id = stream.daemon, stream.handle, stream.attempt_id
+            if attempt_id is not None:
+                if (
+                    handle is None
+                    or daemon.record.instance_uuid != handle.daemon_instance_uuid
+                    or self._daemons.get(handle.daemon_instance_uuid) is not daemon
+                    or self._streams.get(stream.lease) is not stream
+                ):
+                    return _failure(ErrorCode.cleanup_timeout)
+                original_attempt_id = str(stream.handle.start_operation_id)
+                if original_attempt_id != attempt_id:
+                    return _failure(ErrorCode.cleanup_timeout)
+                payload = DisconnectPayload(
+                    attempt_id=original_attempt_id, resolution_failure_ack=True,
+                )
+            else:
+                payload = EmptyPayload()
             result = await self._request(
-                stream.daemon, BackendOperation.disconnect, stream.target, EmptyPayload(), context,
+                daemon, BackendOperation.disconnect, stream.target, payload, context,
                 cleanup=True,
             )
             checked = self._targets.require_cleanup(stream.target)
             if isinstance(checked, Err):
                 return checked
+            if attempt_id is not None:
+                if (
+                    not isinstance(result, Ok) or not isinstance(result.value, DisconnectReply)
+                    or result.value.target != stream.target.canonical_host
+                    or result.value.attempt_id != attempt_id
+                    or result.value.outcome not in {"active_stopped", "failure_acknowledged", "already_retired"}
+                    or stream.attempt_id != attempt_id
+                    or stream.handle != handle or handle is None
+                    or attempt_id != str(handle.start_operation_id)
+                    or stream.daemon is not daemon
+                    or not daemon.alive or not daemon.authenticated
+                    or daemon.record.instance_uuid != handle.daemon_instance_uuid
+                    or self._daemons.get(handle.daemon_instance_uuid) is not daemon
+                    or self._streams.get(stream.lease) is not stream
+                ):
+                    return _failure(ErrorCode.cleanup_timeout)
+                self._drop(stream)
+                self._released.add(handle)
+                self._emit(stream, TransportEventKind.stopped, context=context)
+                return Ok(value=None)
             disconnect_ack = _ack(result, BackendOperation.disconnect, stream.target)
             negative_disconnect = isinstance(result, Err) and result.error.code is ErrorCode.receiver_rejected
             if not (disconnect_ack or negative_disconnect) or not stream.daemon.alive:
