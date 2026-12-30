@@ -89,7 +89,6 @@ def starts(rig):
 )
 async def test_composed_mirror_reconnect_preserves_cap_with_fresh_attempts(replacement):
     policy = MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
-    expected_policy = {"max_size": {"width": 1920, "height": 1080}}
     replacement_instance = InstanceId(UUID(int=10))
     transport = ContextTransport()
     restart_gate = Deferred()
@@ -117,7 +116,6 @@ async def test_composed_mirror_reconnect_preserves_cap_with_fresh_attempts(repla
     destination = target()
     await start_session(rig, destination, mode=Mode.MIRROR, audio=False)
     first = starts(rig)[0]
-    assert first["mirror_video_policy"] == expected_policy
 
     kind = (
         TransportEventKind.network_lost
@@ -135,7 +133,8 @@ async def test_composed_mirror_reconnect_preserves_cap_with_fresh_attempts(repla
         await settle(rig)
 
     second = starts(rig)[1]
-    assert second["mirror_video_policy"] == expected_policy
+    assert second["mirror_video_policy"] == {"max_size": {"width": 1920, "height": 1080}}
+    assert first["mirror_video_policy"] == {"max_size": {"width": 1920, "height": 1080}}
     assert second["context"]["operation_id"] != first["context"]["operation_id"]
     assert second["context"]["transport_lease_id"] != first["context"]["transport_lease_id"]
     after = rig.manager.snapshot(destination.receiver_id)

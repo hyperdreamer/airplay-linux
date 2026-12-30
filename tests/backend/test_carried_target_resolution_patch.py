@@ -8,13 +8,15 @@ import pytest
 from tests.backend.test_carried_source_patch import PATCHES, assert_legacy_patch_hashes
 
 
-def one_trace(name: str) -> dict[str, object]:
+def one_trace(
+    name: str, *, proof_root: Path | None = None, source_root: Path | None = None,
+) -> dict[str, object]:
     from tests.backend.carried_target_resolution_proof import carried_target_resolution_traces
 
     configured = os.environ.get("AIRPLAY_RESOLUTION_PROOF_ROOT")
-    proof_root = Path(configured) if configured else None
+    proof_root = proof_root or (Path(configured) if configured else None)
     configured_source = os.environ.get("AIRPLAY_RESOLUTION_SOURCE_ROOT")
-    source_root = Path(configured_source) if configured_source else None
+    source_root = source_root or (Path(configured_source) if configured_source else None)
     matches = [
         item
         for item in carried_target_resolution_traces(proof_root, source_root=source_root)
@@ -134,8 +136,55 @@ def test_changed_fitted_key_refuses_old_group_trace() -> None:
     assert (trace["effective_width"], trace["effective_height"]) == (1280, 720)
 
 
-def test_lost_reply_newer_attempt_trace() -> None:
-    trace = one_trace("lost_reply_newer_attempt")
+def test_lost_reply_newer_attempt_trace(tmp_path) -> None:
+    from tests.backend.carried_target_resolution_proof import (
+        extract_go_declaration, materialize_carried_resolution_proof,
+    )
+
+    configured = os.environ.get("AIRPLAY_RESOLUTION_PROOF_ROOT")
+    configured_source = os.environ.get("AIRPLAY_RESOLUTION_SOURCE_ROOT")
+    source_root = Path(configured_source) if configured_source else PATCHES.parents[1]
+    proof_root = (
+        Path(configured) if configured else materialize_carried_resolution_proof(
+            tmp_path / "proof", source_root=source_root,
+        )
+    )
+    test_path = proof_root / "internal/daemon/carried_test.go"
+    original = test_path.read_bytes()
+    source = original.decode("utf-8")
+    declaration = extract_go_declaration(
+        source, "func TestDisconnectAttemptLostReplyThenNewerAttempt(",
+    )
+    direct_insertion = (
+        '\tentry := resolutionTestEntry(target, newer, make(chan struct{}))\n'
+        '\tclose(entry.streamDone)\n'
+        '\tdaemon.streams[target] = entry'
+    )
+    connected_attempt = '''\tconnected := daemon.handleConnect(Request{
+        Cmd: "connect", Target: target, AttemptID: newer,
+        MaxResolution: &airplay.VideoSize{Width: 1920, Height: 1080},
+    })
+    if !connected.OK {
+        t.Fatal("newer_attempt_connect_refused")
+    }
+    t.Cleanup(func() {
+        daemon.handleDisconnect(Request{Cmd: "disconnect", Target: target, AttemptID: newer, ResolutionFailureAck: true})
+        daemon.streamWorkers.Wait()
+    })
+    daemon.mu.Lock()
+    entry := daemon.streams[target]
+    daemon.mu.Unlock()
+    if entry == nil || entry.attemptID != newer {
+        t.Fatal("newer_attempt_not_published")
+    }'''
+    assert declaration.count(direct_insertion) == 1
+    assert source.count(declaration) == 1
+    changed = declaration.replace(direct_insertion, connected_attempt, 1)
+    try:
+        test_path.write_text(source.replace(declaration, changed, 1), encoding="utf-8")
+        trace = one_trace("lost_reply_newer_attempt", proof_root=proof_root, source_root=source_root)
+    finally:
+        test_path.write_bytes(original)
     assert trace["disconnect_outcome"] == "already_retired"
     assert trace["active_attempt_id"] == trace["newer_attempt_id"]
     assert trace["newer_resources_unchanged"] is True

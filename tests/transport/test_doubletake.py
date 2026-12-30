@@ -4306,6 +4306,7 @@ async def test_capped_final_handle_is_identical_in_ready_result_and_cleanup(tmp_
     stream = h.transport._streams[handle.lease_id]
     ready = next(event for event in h.events if event.kind is TransportEventKind.ready)
     assert stream.readiness_observation == row.streams[0]
+    assert ready.stream == result.value
     assert handle is stream.handle and ready.stream is handle
     assert handle.video_size == Size(width=1280, height=720)
     assert handle.source_connector == ("DP-1" if verify_source else None)
@@ -5390,8 +5391,8 @@ async def test_capped_duplicate_matching_rows_refuse_among_unrelated_streams(tmp
     result = await h.start(
         ctx=ctx, mirror_video_policy=MirrorVideoPolicy(max_size=Size(width=1920, height=1080)),
     )
-    assert_error(result, ErrorCode.unsupported_mode)
     assert not any(event.kind is TransportEventKind.ready for event in h.events)
+    assert_error(result, ErrorCode.unsupported_mode)
     assert len(h.control.calls(BackendOperation.disconnect)) == 1
     assert h.transport._streams == {}
 
