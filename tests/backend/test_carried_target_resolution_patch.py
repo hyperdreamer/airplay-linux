@@ -96,6 +96,11 @@ def test_target_resolution_patch_executes_carried_contract() -> None:
         "status_actual_size",
         "disconnect_outcomes",
         "cleanup_timeout_retry",
+        "candidate_codec_equivalence",
+        "h264_unusable_sps_refused",
+        "resolution_aliases_refused",
+        "attempt_target_required",
+        "cli_attempt_target_required",
     }
     assert_legacy_patch_hashes()
 

@@ -5465,3 +5465,27 @@ async def test_capped_resolution_failure_is_consumed_by_exact_owner(tmp_path, fa
         assert result.value.video_size == Size(width=1280, height=720)
     assert h.transport._streams[other.lease_id].handle == other
     assert h.b.receiver_id in h.control.connected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("video_size", [None, Size(width=1280, height=720)], ids=["absent", "present"])
+async def test_auto_readiness_finalizes_optional_encoded_size_without_polling(tmp_path, video_size):
+    h = Harness(tmp_path, target_resolution=True, credential_relay=True)
+    row = BackendStream(
+        device="Receiver", target=h.a.canonical_host, state="streaming",
+        has_audio=False, audio_muted=False, video_size=video_size,
+    )
+    h.control.results[BackendOperation.status].append(Ok(value=StatusReply(
+        state="streaming", device="Receiver", target=h.a.canonical_host,
+        has_audio=False, audio_muted=False, needs_credential=False,
+        credential_kind=None, streams=(row,),
+    )))
+
+    result = await h.start()
+
+    assert isinstance(result, Ok), result
+    assert result.value.video_size == video_size
+    ready = next(event for event in reversed(h.events) if event.kind is TransportEventKind.ready)
+    assert ready.stream == result.value
+    assert ready.stream.video_size == video_size
+    assert len(h.control.calls(BackendOperation.status)) == 1

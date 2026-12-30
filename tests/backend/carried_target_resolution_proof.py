@@ -195,7 +195,7 @@ def resolution_proof_files(sources: dict[str, str], *, source_root: Path) -> dic
         "func audioLayoutName(", "func (c *AirPlayClient) setupMirrorSession(",
         "func addModernScreenAudioStreamFields(", "func addScreenAudioStreamFields(",
         "func addFairPlayRootFields(", "func (s *MirrorSession) EncodedVideoSize(",
-        "func (s *MirrorSession) recordEncodedVideoSize(", "func (s *MirrorSession) EffectiveVideoSize(",
+        "func (s *MirrorSession) recordEncodedVideoSize(", "func (s *MirrorSession) clearEncodedVideoSize(", "func (s *MirrorSession) EffectiveVideoSize(",
         "func (s *MirrorSession) failStream(", "func (s *MirrorSession) streamFailure(",
         "func (s *MirrorSession) stopCaptureOnStreamFailure(", "func (s *MirrorSession) StreamFrames(",
         "func codecConfigNeedsSend(", "func min(", "type h264Parser struct",
@@ -309,7 +309,7 @@ def resolution_proof_files(sources: dict[str, str], *, source_root: Path) -> dic
         '"testing")', '"fmt"; "testing"; "doubletake/internal/airplay")',
     ) + "\n" + extract_go_declaration(
         sources["cmd/doubletake-ctl/resolution_test.go"], "func TestParseResolutionConnectAndDisconnect(",
-    ) + "\n"
+    ) + "\n" + _RESOLUTION_CLI_TESTS
     return files
 
 
@@ -895,6 +895,99 @@ func TestResolutionH264EncodedSizeBeforeForward(t *testing.T) {
 	}
 	fmt.Println("TRACE_JSON={\"trace\":\"h264_actual_size\"}")
 }
+
+func resolutionUnusableH264AccessUnit() []byte {
+	var unit []byte
+	for _, nal := range [][]byte{{0x67, 0x42, 0x00, 0x1f}, {0x68, 0xce, 0x06, 0xe2}, {0x65, 0x80}} {
+		unit = append(unit, 0, 0, 0, 1)
+		unit = append(unit, nal...)
+	}
+	return unit
+}
+
+func TestResolutionH264UnusableSPSStopsBeforeForward(t *testing.T) {
+	maximum := VideoSize{Width: 1920, Height: 1080}
+	newSession := func(units ...VideoAccessUnit) (*MirrorSession, *resolutionRecordingConn, error) {
+		connection := &resolutionRecordingConn{}
+		session := &MirrorSession{
+			dataConn: connection, maxResolution: &maximum, videoCodec: VideoCodecH264,
+			streamDone: make(chan struct{}), firstFrameSent: make(chan struct{}),
+		}
+		reader := &resolutionFrameReader{units: units}
+		err := session.StreamFrames(context.Background(), &ScreenCapture{frames: reader}, 0)
+		return session, connection, err
+	}
+	invalid := VideoAccessUnit{AnnexB: resolutionUnusableH264AccessUnit(), PTS: time.Now()}
+	initial, initialConn, initialErr := newSession(invalid)
+	if !errors.Is(initialErr, ErrResolutionUnsupported) || initialConn.Len() != 0 {
+		t.Fatal("h264_unusable_initial_sps_forwarded", initialErr, initialConn.Len())
+	}
+	if _, ok := initial.EncodedVideoSize(); ok {
+		t.Fatal("h264_unusable_initial_sps_published_size")
+	}
+
+	valid := VideoAccessUnit{AnnexB: proofH264AccessUnit(VideoSize{Width: 1280, Height: 720}), PTS: time.Now()}
+	baseline, baselineConn, baselineErr := newSession(valid)
+	if baselineErr == nil || baselineConn.Len() == 0 {
+		t.Fatal("h264_valid_control_did_not_forward", baselineErr, baselineConn.Len())
+	}
+	if size, ok := baseline.EncodedVideoSize(); !ok || size != (VideoSize{Width: 1280, Height: 720}) {
+		t.Fatal("h264_valid_control_size_missing", size, ok)
+	}
+	updated, updatedConn, updatedErr := newSession(valid, invalid)
+	if !errors.Is(updatedErr, ErrResolutionUnsupported) || updatedConn.Len() != baselineConn.Len() {
+		t.Fatal("h264_unusable_update_forwarded", updatedErr, updatedConn.Len(), baselineConn.Len())
+	}
+	if _, ok := updated.EncodedVideoSize(); ok {
+		t.Fatal("h264_unusable_update_retained_stale_size")
+	}
+	fmt.Println("TRACE_JSON={\"trace\":\"h264_unusable_sps_refused\"}")
+}
+
+func TestResolutionCandidateAndCodecPrecedenceIgnoresMaximum(t *testing.T) {
+	info := &ReceiverInfo{
+		Features: uint64(1) << featureScreenMultiCodec,
+		Displays: []DisplayInfo{{
+			WidthPixels: 1280, HeightPixels: 720,
+			WidthPixelsMax: 3840, HeightPixelsMax: 2160,
+		}},
+	}
+	maximum := &VideoSize{Width: 1920, Height: 1080}
+	withoutMaximum, err := info.selectVideo(VideoCodecAuto, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withMaximum, err := info.selectVideo(VideoCodecAuto, true, maximum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withMaximum != withoutMaximum {
+		t.Fatalf("candidate_or_codec_changed_with_maximum: auto=%+v capped=%+v", withoutMaximum, withMaximum)
+	}
+	fitted, err := FitVideoSize(VideoSize{Width: withMaximum.width, Height: withMaximum.height}, maximum)
+	if err != nil || fitted != (VideoSize{Width: 1280, Height: 720}) {
+		t.Fatal("selected_candidate_not_fitted_after_selection", fitted, err)
+	}
+	explicitHEVC, err := info.selectVideo(VideoCodecHEVC, true)
+	if err != nil || explicitHEVC.codec != VideoCodecHEVC || explicitHEVC.width != 3840 || explicitHEVC.height != 2160 {
+		t.Fatal("explicit_hevc_selection_changed", explicitHEVC, err)
+	}
+	fallbackH264, err := info.selectVideo(VideoCodecH264, false)
+	if err != nil || fallbackH264.codec != VideoCodecH264 || fallbackH264.width != 1280 || fallbackH264.height != 720 {
+		t.Fatal("h264_fallback_selection_changed", fallbackH264, err)
+	}
+	fmt.Println("TRACE_JSON={\"trace\":\"candidate_codec_equivalence\",\"codec\":\"h264\",\"width\":1280,\"height\":720}")
+}
+'''
+
+_RESOLUTION_CLI_TESTS = r'''
+func TestResolutionAttemptBearingCLIConnectRequiresTarget(t *testing.T) {
+	request, err := parseConnectArgs([]string{"--attempt-id", "A", "credential-canary"})
+	if err == nil || request.Target != "" {
+		t.Fatalf("targetless attempt-bearing CLI connect was accepted: %+v", request)
+	}
+	fmt.Println("TRACE_JSON={\"trace\":\"cli_attempt_target_required\"}")
+}
 '''
 
 _RESOLUTION_DAEMON_TESTS = r'''
@@ -920,6 +1013,62 @@ func configuredResolutionDaemon(t *testing.T, io *airplay.ResolutionProofIO, max
 	d := resolutionTestDaemon(entry)
 	d.cfg = Config{NoAudio: true, VideoCodec: airplay.VideoCodecAuto, FPS: 30}
 	return d, entry
+}
+
+func TestResolutionAliasesRejectedBeforeLegacyDecode(t *testing.T) {
+	target := "192.0.2.10"
+	attempt := "A"
+	key := resolutionAttemptKey{target: target, attemptID: attempt}
+	requests := []string{
+		`{"cmd":"disconnect","target":"192.0.2.10","ATTEMPT_ID":"A","RESOLUTION_FAILURE_ACK":true,"pin":"forbidden-member"}`,
+		`{"cmd":"disconnect","target":"192.0.2.10","Attempt_Id":"A","ATTEMPT_ID":"A","Resolution_Failure_Ack":true}`,
+		`{"cmd":"disconnect","target":"192.0.2.10","attempt_id":"A","ATTEMPT_ID":"A","resolution_failure_ack":true}`,
+		`{"cmd":"disconnect","target":"192.0.2.10","attempt_id":"A","resolution_failure_ack":false}`,
+		`{"cmd":"disconnect","target":"192.0.2.10","attempt_id":"A","resolution_failure_ack":null}`,
+		`{"cmd":"disconnect","target":"192.0.2.10","attempt_id":"A","resolution_failure_ack":true,"pin":"forbidden-member"}`,
+		`{"cmd":"connect","target":"192.0.2.10","attempt_id":"A","resolution_failure_ack":true}`,
+	}
+	for _, wire := range requests {
+		d := resolutionTestDaemon()
+		d.resolutionFailures[key] = ResolutionFailure{Target: target, AttemptID: attempt, Code: "resolution_unsupported"}
+		response := socket(t, d, wire)
+		if response.OK || response.Code != "invalid_input" || response.Error != "invalid_input" {
+			t.Fatalf("resolution alias or forbidden member was accepted: %s => %+v", wire, response)
+		}
+		if len(d.resolutionFailures) != 1 || len(d.resolutionCompleted) != 0 {
+			t.Fatalf("invalid request changed attempt state for %s", wire)
+		}
+		encoded, err := json.Marshal(response)
+		if err != nil || strings.Contains(string(encoded), "forbidden-member") {
+			t.Fatalf("invalid request leaked forbidden member: %s", encoded)
+		}
+	}
+	fmt.Println("TRACE_JSON={\"trace\":\"resolution_aliases_refused\"}")
+}
+
+func TestAttemptBearingConnectRequiresExplicitTarget(t *testing.T) {
+	target := "192.0.2.10"
+	attempt := "00000000-0000-4000-8000-000000000001"
+	entry := resolutionTestEntry(target, attempt, make(chan struct{}))
+	entry.state = StatePINRequired
+	entry.credentialCh = make(chan string, 1)
+	d := resolutionTestDaemon(entry)
+	wire := `{"cmd":"connect","attempt_id":"00000000-0000-4000-8000-000000000001","pin":"credential-canary"}`
+	response := socket(t, d, wire)
+	if response.OK || response.Code != "invalid_input" || response.Error != "invalid_input" {
+		t.Fatalf("targetless attempt resume was accepted: %+v", response)
+	}
+	if d.streams[target] != entry || entry.state != StatePINRequired || len(entry.credentialCh) != 0 {
+		t.Fatal("targetless resume changed prompt ownership or delivered credentials")
+	}
+	response = d.handleConnect(Request{Cmd: "connect", AttemptID: attempt, Pin: "credential-canary"})
+	if response.OK || response.Code != "invalid_input" || response.Error != "invalid_input" {
+		t.Fatalf("typed targetless attempt resume was accepted: %+v", response)
+	}
+	if d.streams[target] != entry || entry.state != StatePINRequired || len(entry.credentialCh) != 0 {
+		t.Fatal("typed targetless resume changed prompt ownership or delivered credentials")
+	}
+	fmt.Println("TRACE_JSON={\"trace\":\"attempt_target_required\"}")
 }
 
 func TestResolutionFitAfterRefreshFallbackAndDigestRetry(t *testing.T) {
@@ -966,18 +1115,15 @@ func TestResolutionFitAfterRefreshFallbackAndDigestRetry(t *testing.T) {
 				t.Fatal("unexpected_setup_refresh_count", io.SetupCalls, io.Refreshes)
 			}
 			if mode == "fallback" {
-				if len(codecs) != 2 || codecs[0] != airplay.VideoCodecHEVC || codecs[1] != airplay.VideoCodecH264 {
-					t.Fatal("production_fallback_missing", codecs)
-				}
-				if associations[0] == associations[1] || associations[0].broadcast != nil {
-					t.Fatal("failed_hevc_association_retained")
+				if len(codecs) != 1 || codecs[0] != airplay.VideoCodecH264 {
+					t.Fatal("automatic_resolution_changed_candidate_precedence", codecs)
 				}
 			}
 			if mode == "media_first" && codecs[0] != airplay.VideoCodecH264 {
 				t.Fatal("media_first_selection_did_not_use_h264")
 			}
-			if mode == "hevc" && codecs[0] != airplay.VideoCodecHEVC {
-				t.Fatal("automatic_hevc_selection_missing")
+			if mode == "hevc" && codecs[0] != airplay.VideoCodecH264 {
+				t.Fatal("automatic_resolution_changed_candidate_precedence", codecs)
 			}
 			size := sizes[len(sizes)-1]
 			payload := map[string]interface{}{

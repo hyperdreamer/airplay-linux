@@ -2,7 +2,7 @@ diff --git a/cmd/doubletake-ctl/main.go b/cmd/doubletake-ctl/main.go
 index b3a4b5ce5061793257daa36ef43f6a478c04660a..6f2462e2a951269ed095db001fb91af45266627d 100644
 --- a/cmd/doubletake-ctl/main.go
 +++ b/cmd/doubletake-ctl/main.go
-@@ -1,204 +1,327 @@
+@@ -1,204 +1,330 @@
  package main
  
  import (
@@ -273,6 +273,9 @@ index b3a4b5ce5061793257daa36ef43f6a478c04660a..6f2462e2a951269ed095db001fb91af4
 +	if req.MaxResolution != nil && (req.Target == "" || req.AttemptID == "") {
 +		return req, invalid
 +	}
++	if req.AttemptID != "" && req.Target == "" {
++		return req, invalid
++	}
 +	if req.AttemptID != "" && req.MaxResolution == nil && !credential {
 +		return req, invalid
  	}
@@ -352,7 +355,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..243d18528df8505573adf319424e0c707daa7f59
 --- /dev/null
 +++ b/cmd/doubletake-ctl/resolution_test.go
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,56 @@
 +package main
 +
 +import (
@@ -402,6 +405,12 @@ index 0000000000000000000000000000000000000000..243d18528df8505573adf319424e0c70
 +		t.Fatal(req, err)
 +	}
 +	fmt.Println("TRACE_JSON={\"trace\":\"resolution_cli_parser\"}")
++}
++func TestAttemptBearingCLIConnectRequiresTarget(t *testing.T) {
++	request, err := parseConnectArgs([]string{"--attempt-id", "A", "credential-canary"})
++	if err == nil || request.Target != "" {
++		t.Fatalf("targetless attempt-bearing CLI connect was accepted: %+v", request)
++	}
 +}
 diff --git a/cmd/doubletake/main.go b/cmd/doubletake/main.go
 index 629c02a4d8c6bff885fb784826d469602c6d3402..86d1bfcebf9224e35d1a94a994de2ee9d7ec93e0 100644
@@ -2683,7 +2692,7 @@ diff --git a/internal/airplay/mirror.go b/internal/airplay/mirror.go
 index ec9bfeb845fb9e1ecf8e3c837d5a76896d1e9b6d..674d1b431e38ba071a854918f80f52e3b6e01626 100644
 --- a/internal/airplay/mirror.go
 +++ b/internal/airplay/mirror.go
-@@ -1,2879 +1,2924 @@
+@@ -1,2879 +1,2937 @@
  package airplay
  
  import (
@@ -4145,8 +4154,14 @@ index ec9bfeb845fb9e1ecf8e3c837d5a76896d1e9b6d..674d1b431e38ba071a854918f80f52e3
 -				s.videoWidth, s.videoHeight = w, h
 +			if w, h, ok := spsDimensions(latestSPS); ok {
 +				if err := s.recordEncodedVideoSize(w, h); err != nil {
++					if s.maxResolution != nil {
++						s.clearEncodedVideoSize()
++					}
 +					return fmt.Errorf("encoded video size: %w", err)
 +				}
++			} else if s.maxResolution != nil {
++				s.clearEncodedVideoSize()
++				return fmt.Errorf("encoded video size: %w", ErrResolutionUnsupported)
  			}
  			avcC := buildAVCCConfig(latestSPS, latestPPS)
  			if frameCount < 20 {
@@ -5255,6 +5270,13 @@ index ec9bfeb845fb9e1ecf8e3c837d5a76896d1e9b6d..674d1b431e38ba071a854918f80f52e3
 +	return nil
 +}
 +
++func (s *MirrorSession) clearEncodedVideoSize() {
++	s.videoSizeMu.Lock()
++	s.videoWidth = 0
++	s.videoHeight = 0
++	s.videoSizeMu.Unlock()
++}
++
 +func (s *MirrorSession) EffectiveVideoSize() (VideoSize, bool) {
 +	if s.effectiveSize.Width <= 0 || s.effectiveSize.Height <= 0 {
 +		return VideoSize{}, false
@@ -5926,7 +5948,7 @@ diff --git a/internal/airplay/mirror_setup_test.go b/internal/airplay/mirror_set
 index 68b944c4111105e51c093deb74377917d2847585..c1f8285d6810cc099c96e9485099cc7cd842f7ff 100644
 --- a/internal/airplay/mirror_setup_test.go
 +++ b/internal/airplay/mirror_setup_test.go
-@@ -1,1609 +1,1765 @@
+@@ -1,1609 +1,1850 @@
  package airplay
  
  import (
@@ -7692,6 +7714,91 @@ index 68b944c4111105e51c093deb74377917d2847585..c1f8285d6810cc099c96e9485099cc7c
 +		}
 +	}
 +}
++func resolutionH264AccessUnit(sps []byte) []byte {
++	var unit []byte
++	for _, nal := range [][]byte{sps, {0x68, 0xce, 0x06, 0xe2}, {0x65, 0x80}} {
++		unit = append(unit, 0, 0, 0, 1)
++		unit = append(unit, nal...)
++	}
++	return unit
++}
++
++func TestResolutionH264UnusableSPSStopsBeforeForward(t *testing.T) {
++	maximum := VideoSize{Width: 1920, Height: 1080}
++	invalid := VideoAccessUnit{
++		AnnexB: resolutionH264AccessUnit([]byte{0x67, 0x42, 0x00, 0x1f}),
++		PTS:    time.Now(),
++	}
++	connection := &resolutionRecordingConn{}
++	session := &MirrorSession{
++		dataConn: connection, maxResolution: &maximum, videoCodec: VideoCodecH264,
++		streamDone: make(chan struct{}), firstFrameSent: make(chan struct{}),
++	}
++	err := session.StreamFrames(context.Background(), &ScreenCapture{frames: &resolutionFrameReader{units: []VideoAccessUnit{invalid}}}, 0)
++	if !errors.Is(err, ErrResolutionUnsupported) || connection.Len() != 0 {
++		t.Fatalf("h264_unusable_initial_sps_forwarded: error=%v bytes=%d", err, connection.Len())
++	}
++	if _, ok := session.EncodedVideoSize(); ok {
++		t.Fatal("h264_unusable_initial_sps_published_size")
++	}
++
++	valid := VideoAccessUnit{
++		AnnexB: resolutionH264AccessUnit([]byte{0x67, 0x42, 0x00, 0x1f, 0xf4, 0x02, 0x80, 0x2d, 0xfe, 0x80, 0x10}),
++		PTS:    time.Now(),
++	}
++	updatedConnection := &resolutionRecordingConn{}
++	updatedSession := &MirrorSession{
++		dataConn: updatedConnection, maxResolution: &maximum, videoCodec: VideoCodecH264,
++		streamDone: make(chan struct{}), firstFrameSent: make(chan struct{}),
++	}
++	err = updatedSession.StreamFrames(context.Background(), &ScreenCapture{frames: &resolutionFrameReader{units: []VideoAccessUnit{valid, invalid}}}, 0)
++	if !errors.Is(err, ErrResolutionUnsupported) || updatedConnection.Len() == 0 {
++		t.Fatalf("h264_unusable_update_not_refused: error=%v bytes=%d", err, updatedConnection.Len())
++	}
++	controlConnection := &resolutionRecordingConn{}
++	controlSession := &MirrorSession{
++		dataConn: controlConnection, maxResolution: &maximum, videoCodec: VideoCodecH264,
++		streamDone: make(chan struct{}), firstFrameSent: make(chan struct{}),
++	}
++	controlErr := controlSession.StreamFrames(context.Background(), &ScreenCapture{frames: &resolutionFrameReader{units: []VideoAccessUnit{valid}}}, 0)
++	if controlErr == nil || updatedConnection.Len() != controlConnection.Len() {
++		t.Fatalf("h264_unusable_update_forwarded: update=%v control=%v updateBytes=%d controlBytes=%d", err, controlErr, updatedConnection.Len(), controlConnection.Len())
++	}
++	if _, ok := updatedSession.EncodedVideoSize(); ok {
++		t.Fatal("h264_unusable_update_retained_stale_size")
++	}
++}
++
++func TestResolutionCandidateAndCodecPrecedenceIgnoresMaximum(t *testing.T) {
++	info := &ReceiverInfo{
++		Features: uint64(1) << featureScreenMultiCodec,
++		Displays: []DisplayInfo{{
++			WidthPixels: 1280, HeightPixels: 720,
++			WidthPixelsMax: 3840, HeightPixelsMax: 2160,
++		}},
++	}
++	maximum := &VideoSize{Width: 1920, Height: 1080}
++	withoutMaximum, err := info.selectVideo(VideoCodecAuto, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	withMaximum, err := info.selectVideo(VideoCodecAuto, true, maximum)
++	if err != nil || withMaximum != withoutMaximum {
++		t.Fatalf("candidate_or_codec_changed_with_maximum: auto=%+v capped=%+v error=%v", withoutMaximum, withMaximum, err)
++	}
++	fitted, err := FitVideoSize(VideoSize{Width: withMaximum.width, Height: withMaximum.height}, maximum)
++	if err != nil || fitted != (VideoSize{Width: 1280, Height: 720}) {
++		t.Fatalf("selected_candidate_not_fitted_after_selection: %+v %v", fitted, err)
++	}
++	explicitHEVC, err := info.selectVideo(VideoCodecHEVC, true)
++	if err != nil || explicitHEVC.codec != VideoCodecHEVC || explicitHEVC.width != 3840 || explicitHEVC.height != 2160 {
++		t.Fatalf("explicit_hevc_selection_changed: %+v %v", explicitHEVC, err)
++	}
++	fallbackH264, err := info.selectVideo(VideoCodecH264, false)
++	if err != nil || fallbackH264.codec != VideoCodecH264 || fallbackH264.width != 1280 || fallbackH264.height != 720 {
++		t.Fatalf("h264_fallback_selection_changed: %+v %v", fallbackH264, err)
++	}
++}
 diff --git a/internal/airplay/resolution.go b/internal/airplay/resolution.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..5800cc72a553e3f7ceb839470d1bf1cf8f2bb09d
@@ -7792,7 +7899,7 @@ diff --git a/internal/airplay/video_codec.go b/internal/airplay/video_codec.go
 index b63218a63534f7fac793e7abc79c9835113c1f05..9686b012fdffa9f75413cfa88e61b5ecdce4bdcf 100644
 --- a/internal/airplay/video_codec.go
 +++ b/internal/airplay/video_codec.go
-@@ -1,139 +1,143 @@
+@@ -1,139 +1,140 @@
  package airplay
  
  import (
@@ -7855,6 +7962,8 @@ index b63218a63534f7fac793e7abc79c9835113c1f05..9686b012fdffa9f75413cfa88e61b5ec
 -func (i *ReceiverInfo) selectVideo(requested VideoCodec, automaticHEVCAvailable bool) (videoSelection, error) {
 -	_ = automaticHEVCAvailable // Retained for programmatic compatibility.
 +func (i *ReceiverInfo) selectVideo(requested VideoCodec, automaticHEVCAvailable bool, maximum ...*VideoSize) (videoSelection, error) {
++	_ = automaticHEVCAvailable // Retained for programmatic compatibility.
++	_ = maximum // Resolution fitting happens after receiver and codec selection.
  	if requested == "" {
  		requested = VideoCodecH264
  	}
@@ -7873,11 +7982,6 @@ index b63218a63534f7fac793e7abc79c9835113c1f05..9686b012fdffa9f75413cfa88e61b5ec
  		}
  		return videoSelection{codec: VideoCodecHEVC, width: width, height: height, reason: "explicit HEVC"}, nil
  	case VideoCodecAuto:
-+		if len(maximum) > 0 && maximum[0] != nil && automaticHEVCAvailable && i.supportsVideoCodec(VideoCodecHEVC) {
-+			if width, height, available := i.highResolutionVideoCanvas(); available {
-+				return videoSelection{codec: VideoCodecHEVC, width: width, height: height, reason: "capped automatic high-resolution capture"}, nil
-+			}
-+		}
  		width, height := i.MirrorSize()
  		return videoSelection{codec: VideoCodecH264, width: width, height: height, reason: "automatic compatibility path"}, nil
  	default:
@@ -9190,7 +9294,7 @@ index eed221b6a0418cabc6a56aabd09141913d28b13d..e4db504eca17db5051ebf1db339d7457
 +	if request.MaxResolution != nil && (airplay.ValidateVideoSize(*request.MaxResolution) != nil || request.Target == "" || request.AttemptID == "") {
 +		return d.invalidResolutionInput("invalid_input")
 +	}
-+	if request.AttemptID != "" && !validAttemptID(request.AttemptID) {
++	if request.AttemptID != "" && (!validAttemptID(request.AttemptID) || request.Target == "") {
 +		return d.invalidResolutionInput("invalid_input")
 +	}
  	d.mu.Lock()
@@ -10663,7 +10767,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..b65214b9561f19c24da288342ac95df150b3749b
 --- /dev/null
 +++ b/internal/daemon/resolution.go
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,505 @@
 +package daemon
 +
 +import (
@@ -10673,6 +10777,7 @@ index 0000000000000000000000000000000000000000..b65214b9561f19c24da288342ac95df1
 +	"fmt"
 +	"io"
 +	"sort"
++	"strings"
 +	"time"
 +
 +	"doubletake/internal/airplay"
@@ -10743,10 +10848,14 @@ index 0000000000000000000000000000000000000000..b65214b9561f19c24da288342ac95df1
 +	if json.Unmarshal(raw, &fields) != nil {
 +		return false
 +	}
-+	_, maximum := fields["max_resolution"]
-+	_, attempt := fields["attempt_id"]
-+	_, acknowledgement := fields["resolution_failure_ack"]
-+	return maximum || attempt || acknowledgement
++	for name := range fields {
++		if strings.EqualFold(name, "max_resolution") ||
++			strings.EqualFold(name, "attempt_id") ||
++			strings.EqualFold(name, "resolution_failure_ack") {
++			return true
++		}
++	}
++	return false
 +}
 +
 +func invalidResolutionRequest() (Request, error) {
@@ -10798,7 +10907,7 @@ index 0000000000000000000000000000000000000000..b65214b9561f19c24da288342ac95df1
 +			request.Volume = &value
 +		}
 +		if _, ok := fields["attempt_id"]; ok {
-+			if err := validateOptionalString(fields, "attempt_id", &request.AttemptID); err != nil || !validAttemptID(request.AttemptID) {
++			if err := validateOptionalString(fields, "attempt_id", &request.AttemptID); err != nil || !validAttemptID(request.AttemptID) || request.Target == "" {
 +				return invalidResolutionRequest()
 +			}
 +		}

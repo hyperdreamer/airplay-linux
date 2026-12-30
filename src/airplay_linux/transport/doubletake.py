@@ -1396,6 +1396,8 @@ class DoubleTakeTransport:
                 return _failure(ErrorCode.stale_event)
             if stream.abandoned or not stream.daemon.alive:
                 return _failure(ErrorCode.stale_event)
+            if observation is not None:
+                stream.handle = replace(stream.handle, video_size=observation.video_size)
         source_observation = stream.source_observation
         payload = EventEmpty()
         if (
