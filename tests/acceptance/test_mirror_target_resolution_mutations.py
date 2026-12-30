@@ -776,12 +776,18 @@ def apply_mutation(root: Path, mutation: GuardMutation) -> Path:
     return source_path
 
 
-def verify_guard(root: Path, mutation: GuardMutation, expected_failure: str) -> None:
+def verify_guard(
+    root: Path, mutation: GuardMutation, expected_failure: str,
+    *, record_path: Path | None = None,
+) -> None:
     collect_guard_node(root, mutation)
+    nodes = selected_nodes(mutation)
     source_path = mutation_source_path(root, mutation)
     original = source_path.read_bytes()
     baseline = run_guard(root, mutation)
     assert baseline.returncode == 0, baseline.stdout + baseline.stderr
+    eligible: list[dict[str, object]] = []
+    mutant: subprocess.CompletedProcess[str] | None = None
     try:
         changed_path = apply_mutation(root, mutation)
         assert changed_path == source_path
@@ -799,7 +805,7 @@ def verify_guard(root: Path, mutation: GuardMutation, expected_failure: str) -> 
         output = mutant.stdout + mutant.stderr
         assert mutant.returncode == 1, f"mutant survived or setup failed: {mutation.name}: {output}"
         failures = json.loads((root / "guard-call-report.json").read_text())
-        eligible = [item for item in failures if item["nodeid"] in selected_nodes(mutation)
+        eligible = [item for item in failures if item["nodeid"] in nodes
                     and item["exception_type"] == "AssertionError"]
         assert eligible, output
         if SCOPES[mutation.name][0] == "go":
@@ -816,6 +822,21 @@ def verify_guard(root: Path, mutation: GuardMutation, expected_failure: str) -> 
         source_path.write_bytes(original)
     restored = run_guard(root, mutation)
     assert restored.returncode == 0, restored.stdout + restored.stderr
+    if record_path is not None:
+        record = {
+            "name": mutation.name,
+            "scope": SCOPES[mutation.name][1],
+            "path": mutation.path,
+            "anchor": mutation.old,
+            "nodes": list(nodes),
+            "baseline_exit": baseline.returncode,
+            "mutant_exit": mutant.returncode if mutant is not None else None,
+            "behavioral_failure": eligible[0],
+            "restored_exit": restored.returncode,
+            "classification": "behavioral_mutant_killed",
+        }
+        with record_path.open("a", encoding="utf-8") as output:
+            output.write(json.dumps(record, sort_keys=True) + "\n")
 
 
 def test_ready_order_equal_length_same_second_mutation_changes_and_restores(tmp_path):
@@ -1067,6 +1088,7 @@ def test_every_guard_has_a_green_baseline_named_kill_and_restored_control(tmp_pa
     assert {mutation.name for mutation in MUTATIONS} == set(SCOPES)
     test_go_mutation_package_mapping_is_complete_and_consistent()
     source_root = Path(__file__).resolve().parents[2]
+    record_path = tmp_path / "mutation-records.jsonl"
     for mutation in MUTATIONS:
         copied_root = tmp_path / mutation.name
         shutil.copytree(
@@ -1074,7 +1096,21 @@ def test_every_guard_has_a_green_baseline_named_kill_and_restored_control(tmp_pa
             ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache"),
         )
         try:
-            verify_guard(copied_root, mutation, EXPECTED_FAILURES[mutation.name])
+            verify_guard(
+                copied_root, mutation, EXPECTED_FAILURES[mutation.name],
+                record_path=record_path,
+            )
         finally:
             shutil.rmtree(copied_root, ignore_errors=True)
             shutil.rmtree(resolution_proof_root(copied_root), ignore_errors=True)
+    records = [json.loads(line) for line in record_path.read_text().splitlines()]
+    assert len(records) == len(MUTATIONS)
+    assert {record["name"] for record in records} == {mutation.name for mutation in MUTATIONS}
+    assert all(
+        record["baseline_exit"] == 0
+        and record["mutant_exit"] == 1
+        and record["restored_exit"] == 0
+        and record["classification"] == "behavioral_mutant_killed"
+        for record in records
+    )
+    print(f"MUTATION_RECORDS={record_path}")
