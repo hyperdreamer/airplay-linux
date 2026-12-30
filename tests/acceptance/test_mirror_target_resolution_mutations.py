@@ -787,6 +787,7 @@ def verify_guard(
     baseline = run_guard(root, mutation)
     assert baseline.returncode == 0, baseline.stdout + baseline.stderr
     eligible: list[dict[str, object]] = []
+    behavioral_failure: dict[str, object] | None = None
     mutant: subprocess.CompletedProcess[str] | None = None
     try:
         changed_path = apply_mutation(root, mutation)
@@ -809,20 +810,34 @@ def verify_guard(
                     and item["exception_type"] == "AssertionError"]
         assert eligible, output
         if SCOPES[mutation.name][0] == "go":
-            assert any(
-                go_behavior_failure_matches(
-                    item, expected_failure, GO_SELECTED_TESTS[mutation.name],
-                )
-                for item in eligible
-            ), (mutation.name, expected_failure, eligible, output)
+            behavioral_failure = next(
+                (
+                    item for item in eligible
+                    if go_behavior_failure_matches(
+                        item, expected_failure, GO_SELECTED_TESTS[mutation.name],
+                    )
+                ),
+                None,
+            )
+            assert behavioral_failure is not None, (
+                mutation.name, expected_failure, eligible, output,
+            )
         else:
             wanted = " ".join(expected_failure.split())
-            assert any(wanted in " ".join(item["statement"].split()) for item in eligible), failures
+            behavioral_failure = next(
+                (
+                    item for item in eligible
+                    if wanted in " ".join(item["statement"].split())
+                ),
+                None,
+            )
+            assert behavioral_failure is not None, failures
     finally:
         source_path.write_bytes(original)
     restored = run_guard(root, mutation)
     assert restored.returncode == 0, restored.stdout + restored.stderr
     if record_path is not None:
+        assert behavioral_failure is not None
         record = {
             "name": mutation.name,
             "scope": SCOPES[mutation.name][1],
@@ -831,7 +846,7 @@ def verify_guard(
             "nodes": list(nodes),
             "baseline_exit": baseline.returncode,
             "mutant_exit": mutant.returncode if mutant is not None else None,
-            "behavioral_failure": eligible[0],
+            "behavioral_failure": behavioral_failure,
             "restored_exit": restored.returncode,
             "classification": "behavioral_mutant_killed",
         }
@@ -1082,13 +1097,16 @@ def test_go_guards_reach_mapped_package_before_matcher(tmp_path, monkeypatch):
             for path in proof_root.rglob("*.go")} == original_sources
 
 
-def test_every_guard_has_a_green_baseline_named_kill_and_restored_control(tmp_path):
+def test_every_guard_has_a_green_baseline_named_kill_and_restored_control(
+    tmp_path, tmp_path_factory, request,
+):
     assert len({mutation.name for mutation in MUTATIONS}) == len(MUTATIONS)
     assert {mutation.name for mutation in MUTATIONS} == set(EXPECTED_FAILURES)
     assert {mutation.name for mutation in MUTATIONS} == set(SCOPES)
     test_go_mutation_package_mapping_is_complete_and_consistent()
     source_root = Path(__file__).resolve().parents[2]
     record_path = tmp_path / "mutation-records.jsonl"
+    record_path.unlink(missing_ok=True)
     for mutation in MUTATIONS:
         copied_root = tmp_path / mutation.name
         shutil.copytree(
@@ -1104,8 +1122,13 @@ def test_every_guard_has_a_green_baseline_named_kill_and_restored_control(tmp_pa
             shutil.rmtree(copied_root, ignore_errors=True)
             shutil.rmtree(resolution_proof_root(copied_root), ignore_errors=True)
     records = [json.loads(line) for line in record_path.read_text().splitlines()]
-    assert len(records) == len(MUTATIONS)
-    assert {record["name"] for record in records} == {mutation.name for mutation in MUTATIONS}
+    assert record_path.resolve().is_relative_to(tmp_path_factory.getbasetemp().resolve())
+    assert len(MUTATIONS) == 27
+    assert len(records) == 27
+    names = [record["name"] for record in records]
+    assert len(names) == 27
+    assert len(set(names)) == 27
+    assert set(names) == {mutation.name for mutation in MUTATIONS}
     assert all(
         record["baseline_exit"] == 0
         and record["mutant_exit"] == 1
@@ -1113,4 +1136,6 @@ def test_every_guard_has_a_green_baseline_named_kill_and_restored_control(tmp_pa
         and record["classification"] == "behavioral_mutant_killed"
         for record in records
     )
-    print(f"MUTATION_RECORDS={record_path}")
+    terminalreporter = request.config.pluginmanager.get_plugin("terminalreporter")
+    assert terminalreporter is not None
+    terminalreporter.write_line(f"MUTATION_RECORDS={record_path.resolve()}")
