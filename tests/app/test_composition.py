@@ -13,6 +13,11 @@ from airplay_linux.domain.resources import Err, ErrorCode, MirrorVideoPolicy, Ok
 from airplay_linux.runtime import RuntimeConfig, build_runtime, compose_handlers, compose_manager
 from airplay_linux.session import ManagerDeps, Route
 from airplay_linux.session.testing import SessionRig
+from airplay_linux.storage import AtomicFiles
+from airplay_linux.storage.application_settings import (
+    ApplicationSettings,
+    JsonApplicationSettingsStore,
+)
 
 
 def test_parse_args_diagnostics_is_read_only_command() -> None:
@@ -23,6 +28,7 @@ def test_parse_args_diagnostics_is_read_only_command() -> None:
 
 def test_mirror_max_resolution_cli_parses_policy(tmp_path: Path):
     omitted = parse_args(["--state-root", str(tmp_path / "state"), "--runtime-root", str(tmp_path / "run")])
+    assert omitted.mirror_max_resolution is None
     assert _roots(omitted).mirror_video_policy == MirrorVideoPolicy()
     args = parse_args([
         "--mirror-max-resolution", "0001920x001080",
@@ -30,6 +36,53 @@ def test_mirror_max_resolution_cli_parses_policy(tmp_path: Path):
     ])
     assert args.mirror_max_resolution == MirrorVideoPolicy(max_size=Size(width=1920, height=1080))
     assert _roots(args).mirror_video_policy.max_size == Size(width=1920, height=1080)
+
+
+def test_roots_uses_saved_mirror_maximum_when_cli_option_is_omitted(tmp_path: Path):
+    state = tmp_path / "state"
+    store = JsonApplicationSettingsStore(AtomicFiles(state))
+    saved = ApplicationSettings(mirror_max_resolution=Size(width=1920, height=1080))
+    assert store.save(saved) == Ok(value=None)
+
+    args = parse_args([
+        "--state-root", str(state), "--runtime-root", str(tmp_path / "run"),
+    ])
+    config = _roots(args)
+
+    assert config.mirror_video_policy == MirrorVideoPolicy(max_size=saved.mirror_max_resolution)
+    assert isinstance(config.application_settings_store, JsonApplicationSettingsStore)
+    assert config.application_settings_store._files.root == state
+
+
+def test_explicit_cli_policy_overrides_saved_mirror_maximum(tmp_path: Path):
+    state = tmp_path / "state"
+    store = JsonApplicationSettingsStore(AtomicFiles(state))
+    assert store.save(ApplicationSettings(
+        mirror_max_resolution=Size(width=1920, height=1080),
+    )) == Ok(value=None)
+
+    args = parse_args([
+        "--mirror-max-resolution", "1280x720",
+        "--state-root", str(state), "--runtime-root", str(tmp_path / "run"),
+    ])
+
+    assert _roots(args).mirror_video_policy == MirrorVideoPolicy(
+        max_size=Size(width=1280, height=720),
+    )
+
+
+def test_roots_uses_automatic_after_invalid_saved_settings(tmp_path: Path, capsys):
+    state = tmp_path / "state"
+    files = AtomicFiles(state)
+    files.write("application-settings.json", b"invalid")
+
+    args = parse_args([
+        "--state-root", str(state), "--runtime-root", str(tmp_path / "run"),
+    ])
+    config = _roots(args)
+
+    assert config.mirror_video_policy == MirrorVideoPolicy()
+    assert "saved application settings could not be read" in capsys.readouterr().err.lower()
 
 
 @pytest.mark.parametrize("value", [

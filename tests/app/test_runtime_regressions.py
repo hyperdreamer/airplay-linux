@@ -32,6 +32,28 @@ def _config(tmp_path: Path, *, live: bool = False) -> RuntimeConfig:
 
 
 @pytest.mark.asyncio
+async def test_runtime_preserves_the_configured_application_settings_store(tmp_path):
+    from airplay_linux.storage import AtomicFiles
+    from airplay_linux.storage.application_settings import JsonApplicationSettingsStore
+
+    rig = SessionRig()
+    store = JsonApplicationSettingsStore(AtomicFiles(tmp_path / "state"))
+    config = RuntimeConfig(
+        state_root=tmp_path / "state",
+        runtime_root=tmp_path / "runtime",
+        live=False,
+        application_settings_store=store,
+    )
+
+    result = await build_runtime(config, {"deps": rig.deps})
+
+    assert isinstance(result, Ok)
+    runtime = result.value
+    assert runtime.application_settings_store is store
+    await runtime.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_runtime_config_installs_mirror_policy_in_all_dependency_branches(tmp_path, monkeypatch):
     from airplay_linux import runtime as composition
     from airplay_linux.domain.ports import CommandOutput
@@ -179,6 +201,7 @@ async def test_runtime_live_build_wires_production_presenter_and_dialog_factory(
 
     assert isinstance(runtime.presenter, Presenter)
     assert isinstance(runtime.dialogs, QtDialogFactory)
+    assert runtime.presenter._settings_store is runtime.application_settings_store
     await runtime.shutdown()
 
 

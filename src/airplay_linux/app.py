@@ -19,6 +19,7 @@ from collections.abc import Sequence
 
 from airplay_linux.domain.resources import Err, MirrorVideoPolicy, Size
 from airplay_linux.runtime import RuntimeConfig, build_runtime
+from airplay_linux.storage import AtomicFiles, JsonApplicationSettingsStore
 
 
 _MIRROR_MAXIMUM_ERROR = (
@@ -71,10 +72,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--mirror-max-resolution",
         dest="mirror_max_resolution",
         type=_parse_mirror_max_resolution,
-        default=MirrorVideoPolicy(),
+        default=None,
         help=(
             "maximum encoded Mirror canvas WIDTHxHEIGHT for every Mirror session in this "
-            "instance (default: receiver negotiation)"
+            "instance (default: saved GUI setting or receiver negotiation)"
         ),
     )
     parser.add_argument("--state-root", type=str, default=None, help="override the metadata root")
@@ -87,8 +88,26 @@ def _roots(args: argparse.Namespace) -> RuntimeConfig:
 
     state = Path(args.state_root) if args.state_root else _default_state_root()
     runtime = Path(args.runtime_root) if args.runtime_root else _default_runtime_root()
+    settings_store = JsonApplicationSettingsStore(AtomicFiles(state))
+    saved = settings_store.load()
+    if isinstance(saved, Err):
+        print(
+            "Saved application settings could not be read; using the command-line value or automatic sizing.",
+            file=sys.stderr,
+        )
+        policy = (
+            args.mirror_max_resolution
+            if args.mirror_max_resolution is not None else MirrorVideoPolicy()
+        )
+    elif args.mirror_max_resolution is not None:
+        policy = args.mirror_max_resolution
+    else:
+        policy = MirrorVideoPolicy(max_size=saved.value.mirror_max_resolution)
     return RuntimeConfig(
-        state_root=state, runtime_root=runtime, mirror_video_policy=args.mirror_max_resolution,
+        state_root=state,
+        runtime_root=runtime,
+        mirror_video_policy=policy,
+        application_settings_store=settings_store,
     )
 
 

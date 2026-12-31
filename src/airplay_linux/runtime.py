@@ -70,6 +70,7 @@ from airplay_linux.session.shutdown import ShutdownCoordinator
 from airplay_linux.session.virtual import build_virtual_handlers, compose_virtual_handlers
 from airplay_linux.storage import (
     AtomicFiles,
+    JsonApplicationSettingsStore,
     JsonDaemonCleanupIntentStore,
     JsonDaemonStore,
     JsonLaunchReceiptStore,
@@ -278,6 +279,7 @@ class RuntimeConfig:
     runtime_root: Path
     live: bool = True
     mirror_video_policy: MirrorVideoPolicy = MirrorVideoPolicy()
+    application_settings_store: JsonApplicationSettingsStore | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "state_root", _absolute("state_root", self.state_root))
@@ -286,6 +288,11 @@ class RuntimeConfig:
             raise TypeError("live must be a bool")
         if type(self.mirror_video_policy) is not MirrorVideoPolicy:
             raise TypeError("mirror_video_policy must be a MirrorVideoPolicy")
+        if (
+            self.application_settings_store is not None
+            and type(self.application_settings_store) is not JsonApplicationSettingsStore
+        ):
+            raise TypeError("application_settings_store must be a JsonApplicationSettingsStore")
 
 
 def compose_handlers(deps: ManagerDeps) -> Mapping[Route, Handler]:
@@ -764,6 +771,7 @@ class Runtime:
     persistence: SessionPersistence
     startup_recovery: StartupRecovery
     shutdown_coordinator: ShutdownCoordinator
+    application_settings_store: JsonApplicationSettingsStore
     presenter: Any = None
     dialogs: Any = None
     window: Any = None
@@ -882,6 +890,7 @@ def _build_live_presenter(runtime: Runtime, report_provider: Callable[[], Any]) 
         runtime.shutdown,
         refresh_capabilities=runtime._refresh_capabilities,
         screencast=runtime.screencast,
+        settings_store=runtime.application_settings_store,
     )
     runtime.qt_app = qt_app
     runtime.window = window
@@ -903,6 +912,10 @@ async def build_runtime(
     individual = set(provided) & _ADAPTER_OVERRIDES
     if deps_override is None and individual:
         raise TypeError("individual runtime adapter overrides require a deps override")
+
+    settings_store = config.application_settings_store
+    if settings_store is None:
+        settings_store = JsonApplicationSettingsStore(AtomicFiles(config.state_root))
 
     if deps_override is None:
         graph = await _compose_production(config, process=provided.get("process"))
@@ -950,6 +963,7 @@ async def build_runtime(
         persistence=persistence,
         startup_recovery=startup,
         shutdown_coordinator=coordinator,
+        application_settings_store=settings_store,
         presenter=presenter,
         gated=gated,
         _refresh_capabilities=refresh,

@@ -125,6 +125,7 @@ from airplay_linux.domain.resources import (
     TrustState,
     VolumeLevel,
 )
+from airplay_linux.storage import JsonApplicationSettingsStore
 from airplay_linux.storage.repositories import PreferenceAccess
 from airplay_linux.ui.dialogs import (
     ConfirmStopDialog,
@@ -319,9 +320,12 @@ class Presenter:
         refresh_capabilities: Callable[[], Awaitable[Any]] | None = None,
         screencast: Any | None = None,
         credential_recovery: Any | None = None,
+        settings_store: JsonApplicationSettingsStore | None = None,
     ) -> None:
         if not isinstance(window, MainWindow):
             raise TypeError("window must be a MainWindow")
+        if settings_store is not None and type(settings_store) is not JsonApplicationSettingsStore:
+            raise TypeError("settings_store must be a JsonApplicationSettingsStore")
         for name, value in (
             ("capabilities", capabilities),
             ("request_shutdown", request_shutdown),
@@ -348,6 +352,7 @@ class Presenter:
         # portal's remembered screen approvals.  A composition that supplies no
         # permission store fails the action instead of pretending it is absent.
         self._screencast = screencast
+        self._settings_store = settings_store
         self._credential_recovery = credential_recovery or getattr(
             getattr(manager, "deps", None), "credential_recovery", None,
         )
