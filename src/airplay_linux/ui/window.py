@@ -212,6 +212,7 @@ class MainWindow(QMainWindow):
     resolution_selected = Signal(int, int)
     mute_requested = Signal(bool)
     volume_requested = Signal(int)
+    settings_requested = Signal()
     closing_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -237,6 +238,16 @@ class MainWindow(QMainWindow):
         layout.setSpacing(6)
 
         self._build_toolbar()
+        self._settings_notice = QLabel("", central)
+        self._settings_notice.setObjectName("mirrorSettingsNotice")
+        self._settings_notice.setAccessibleName("Mirror settings status")
+        self._settings_notice.setWordWrap(True)
+        self._settings_notice.setStyleSheet(
+            "color: #234f78; background: #eaf5ff; border: 1px solid #b9d5ee;"
+            " border-radius: 6px; padding: 8px;"
+        )
+        self._settings_notice.setVisible(False)
+        layout.addWidget(self._settings_notice)
         splitter = QSplitter(Qt.Orientation.Horizontal, central)
         splitter.setObjectName("dashboardSplitter")
         splitter.addWidget(self._build_receiver_panel(splitter))
@@ -286,11 +297,8 @@ class MainWindow(QMainWindow):
         self._settings = QPushButton("Settings", toolbar)
         self._settings.setObjectName("settingsButton")
         self._settings.setAccessibleName("Settings")
-        self._settings.setToolTip(
-            "Application settings are not available yet; this window only exposes "
-            "the operations dashboard"
-        )
-        self._settings.setEnabled(False)  # settings land with the presenter
+        self._settings.setToolTip("Configure the app-wide Mirror maximum resolution")
+        self._settings.setEnabled(False)
         toolbar.addWidget(self._settings)
 
     def _build_receiver_panel(self, parent: QWidget) -> QWidget:
@@ -546,6 +554,9 @@ class MainWindow(QMainWindow):
         self._virtual.clicked.connect(lambda: self._request_mode(Mode.VIRTUAL))
         self._mute.toggled.connect(self._request_mute)
         self._volume_slider.valueChanged.connect(self._request_volume)
+        self._settings.clicked.connect(
+            lambda _checked=False: self.settings_requested.emit()
+        )
         self._source.currentIndexChanged.connect(self._source_changed)
         self._resolution.currentIndexChanged.connect(self._resolution_changed)
         self._table.selectionModel().currentRowChanged.connect(self._row_changed)
@@ -594,6 +605,26 @@ class MainWindow(QMainWindow):
                 raise TypeError("set_activity requires ActivityEvent values")
             lines.append(f"{event.utc}  {event.message}")
         self._activity.setPlainText("\n".join(lines))
+
+    def set_settings_enabled(self, enabled: bool) -> None:
+        """Enable application settings only when a durable store is connected."""
+        if type(enabled) is not bool:
+            raise TypeError("enabled must be a bool")
+        self._settings.setEnabled(enabled)
+
+    def show_mirror_settings_saved(self, maximum: Size | None) -> None:
+        """Show that a saved app-wide Mirror policy takes effect after restart."""
+        if maximum is None:
+            value = "Automatic"
+        elif type(maximum) is Size:
+            value = f"{maximum.width} × {maximum.height}"
+        else:
+            raise TypeError("maximum must be a Size or None")
+        self._settings_notice.setText(
+            f"Mirror maximum saved: {value}. Restart AirPlay Linux to apply. "
+            "Current streams and reconnects keep their startup policy."
+        )
+        self._settings_notice.setVisible(True)
 
     def set_summary(self, available: int, sessions: int, environment: str) -> None:
         """Render the toolbar's available/session counts and environment name."""

@@ -39,12 +39,16 @@ from typing import Final
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent, QHideEvent
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
+    QRadioButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -52,7 +56,7 @@ from PySide6.QtWidgets import (
 from airplay_linux.domain.operations import ChallengeView, SensitiveText
 from airplay_linux.domain.relay import relay_credential_representable
 from airplay_linux.domain.records import RecoveryItem
-from airplay_linux.domain.resources import Mode, Size
+from airplay_linux.domain.resources import MirrorVideoPolicy, Mode, Size
 from airplay_linux.ui.state import Action
 
 _MODE_LABELS: dict[Mode, str] = {
@@ -597,6 +601,140 @@ class ResolutionDialog(_DecisionDialog):
     def reject(self) -> None:  # noqa: D102 - Qt override
         self._decision = None
         super().reject()
+
+
+class MirrorResolutionSettingsDialog(QDialog):
+    """Edit the app-wide Mirror maximum for a later application launch."""
+
+    save_requested = Signal(object)
+
+    def __init__(
+        self,
+        mirror_max_resolution: Size | None,
+        parent: QWidget | None = None,
+        *,
+        load_error: str | None = None,
+    ) -> None:
+        super().__init__(parent)
+        if mirror_max_resolution is not None and type(mirror_max_resolution) is not Size:
+            raise TypeError("mirror_max_resolution must be a Size or None")
+        self.setObjectName("mirrorResolutionSettingsDialog")
+        self.setWindowTitle("Settings")
+        self.setModal(True)
+        self.setMinimumWidth(420)
+
+        self._automatic = QRadioButton("Automatic", self)
+        self._automatic.setObjectName("automaticResolutionRadio")
+        self._automatic.setAccessibleName("Automatic Mirror maximum")
+        self._custom = QRadioButton("Set a maximum", self)
+        self._custom.setObjectName("customResolutionRadio")
+        self._custom.setAccessibleName("Set a custom Mirror maximum")
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        self._mode_group.addButton(self._automatic)
+        self._mode_group.addButton(self._custom)
+
+        self._width = QSpinBox(self)
+        self._width.setObjectName("maximumWidthSpinBox")
+        self._width.setAccessibleName("Maximum width in pixels")
+        self._height = QSpinBox(self)
+        self._height.setObjectName("maximumHeightSpinBox")
+        self._height.setAccessibleName("Maximum height in pixels")
+        for field in (self._width, self._height):
+            field.setRange(2, 16384)
+            field.setSingleStep(2)
+            field.setSuffix(" px")
+        self._width.setValue(mirror_max_resolution.width if mirror_max_resolution else 1920)
+        self._height.setValue(mirror_max_resolution.height if mirror_max_resolution else 1080)
+        self._automatic.setChecked(mirror_max_resolution is None)
+        self._custom.setChecked(mirror_max_resolution is not None)
+
+        self._error = QLabel(self)
+        self._error.setObjectName("settingsErrorLabel")
+        self._error.setWordWrap(True)
+        self._error.setStyleSheet("color: #b00020;")
+        self._error.setVisible(False)
+        if load_error is not None:
+            self.show_error(load_error)
+
+        self._save = QPushButton("Save", self)
+        self._save.setObjectName("saveSettingsButton")
+        self._save.setAccessibleName("Save Mirror maximum settings")
+        self._save.setDefault(True)
+        self._save.clicked.connect(self._request_save)
+        self._build_layout()
+
+    def show_error(self, message: str) -> None:
+        if not isinstance(message, str):
+            raise TypeError("settings error must be text")
+        self._error.setText(message)
+        self._error.setVisible(bool(message))
+
+    def _request_save(self) -> None:
+        if self._automatic.isChecked():
+            self._error.clear()
+            self._error.setVisible(False)
+            self.save_requested.emit(None)
+            return
+        try:
+            maximum = Size(width=self._width.value(), height=self._height.value())
+            MirrorVideoPolicy(max_size=maximum)
+        except (TypeError, ValueError):
+            self.show_error("Enter even width and height values from 2 to 16384 pixels.")
+            return
+        self._error.clear()
+        self._error.setVisible(False)
+        self.save_requested.emit(maximum)
+
+    def _build_layout(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(8)
+        heading = QLabel("Mirror video", self)
+        heading.setObjectName("settingsSectionHeading")
+        font = heading.font()
+        font.setBold(True)
+        heading.setFont(font)
+        layout.addWidget(heading)
+        layout.addWidget(QLabel(
+            "Limit the encoded Mirror canvas across this app instance.", self,
+        ))
+        layout.addWidget(self._automatic)
+        layout.addWidget(QLabel("Use receiver negotiation", self))
+        layout.addWidget(self._custom)
+
+        form = QFormLayout()
+        form.addRow("Width", self._width)
+        form.addRow("Height", self._height)
+        layout.addLayout(form)
+        layout.addWidget(QLabel(
+            "Each dimension must be even and between 2 and 16384 pixels.", self,
+        ))
+        layout.addWidget(QLabel(
+            "Restart AirPlay Linux to apply a changed value. An explicit "
+            "--mirror-max-resolution launch value takes priority.",
+            self,
+        ))
+        layout.addWidget(self._error)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("Cancel", self)
+        cancel.setObjectName("cancelSettingsButton")
+        cancel.setAccessibleName("Cancel Mirror settings")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        buttons.addWidget(self._save)
+        layout.addLayout(buttons)
+
+        self._automatic.toggled.connect(self._update_fields)
+        self._custom.toggled.connect(self._update_fields)
+        self._update_fields()
+
+    def _update_fields(self, *_args: object) -> None:
+        enabled = self._custom.isChecked()
+        self._width.setEnabled(enabled)
+        self._height.setEnabled(enabled)
 
 
 class OrphanDialog(_DecisionDialog):

@@ -27,14 +27,16 @@ airplay-linux --check-environment
 airplay-linux --mirror-max-resolution 1920x1080
 ```
 
-Omitting `--mirror-max-resolution` selects automatic Mirror sizing. A supplied value must be
-`WIDTHxHEIGHT` with even dimensions from 2 through 16384; `auto` is not an accepted value. The
-policy applies to every Mirror started by this application instance, so changing it takes effect
-after restarting the application. The backend must independently prove target-resolution support
-before a capped Start is dispatched. The readout reports the actual encoded dimensions when they
-are verified and shows `Unknown` while that observation is unavailable. Source geometry,
-backend-fitted capture size and actual encoded size are separate measurements. The option does
-not create per-receiver preferences and does not set Virtual display resolution.
+The dashboard Settings button saves an app-wide Mirror maximum for the next launch. Automatic
+clears the saved maximum and uses receiver negotiation. An explicit
+`--mirror-max-resolution WIDTHxHEIGHT` value takes priority over the saved GUI setting. A supplied
+CLI value must be `WIDTHxHEIGHT` with even dimensions from 2 through 16384; `auto` is not an
+accepted CLI value. The policy applies to every Mirror started by this application instance, so GUI
+changes take effect after restarting the application. The backend must independently prove
+target-resolution support before a capped Start is dispatched. The readout reports the actual
+encoded dimensions when they are verified and shows `Unknown` while that observation is unavailable.
+Source geometry, backend-fitted capture size and actual encoded size are separate measurements. The
+setting does not create per-receiver preferences and does not set Virtual display resolution.
 
 ## Two modes
 

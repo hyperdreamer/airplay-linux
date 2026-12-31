@@ -125,10 +125,11 @@ from airplay_linux.domain.resources import (
     TrustState,
     VolumeLevel,
 )
-from airplay_linux.storage import JsonApplicationSettingsStore
+from airplay_linux.storage import ApplicationSettings, JsonApplicationSettingsStore
 from airplay_linux.storage.repositories import PreferenceAccess
 from airplay_linux.ui.dialogs import (
     ConfirmStopDialog,
+    MirrorResolutionSettingsDialog,
     OrphanDialog,
     PairingAnswer,
     PairingDialog,
@@ -353,6 +354,8 @@ class Presenter:
         # permission store fails the action instead of pretending it is absent.
         self._screencast = screencast
         self._settings_store = settings_store
+        self._settings_dialog: MirrorResolutionSettingsDialog | None = None
+        self._window.set_settings_enabled(settings_store is not None)
         self._credential_recovery = credential_recovery or getattr(
             getattr(manager, "deps", None), "credential_recovery", None,
         )
@@ -444,6 +447,7 @@ class Presenter:
         self._window.resolution_selected.connect(self._on_resolution_selected)
         self._window.mute_requested.connect(self._on_mute_requested)
         self._window.volume_requested.connect(self._on_volume_requested)
+        self._window.settings_requested.connect(self._on_settings_requested)
         self._window.closing_requested.connect(self._on_closing_requested)
         self._subscribe(self._manager.subscribe, self._bridge.snapshot.emit)
         self._subscribe(self._discovery.subscribe, self._bridge.discovery.emit)
@@ -1332,6 +1336,70 @@ class Presenter:
             return
         self._selected_resolution[receiver_id] = size
         self._request_render()
+
+    def _on_settings_requested(self) -> None:
+        store = self._settings_store
+        if store is None or self._shutting_down or self._disposed:
+            return
+        if self._settings_dialog is not None and self._settings_dialog.isVisible():
+            return
+        try:
+            loaded = store.load()
+        except Exception:  # noqa: BLE001 - disk details do not belong in the UI
+            loaded = Err(error=diagnostic(ErrorCode.persistence_failed))
+        if isinstance(loaded, Ok) and isinstance(loaded.value, ApplicationSettings):
+            maximum = loaded.value.mirror_max_resolution
+            load_error = None
+        else:
+            maximum = None
+            load_error = (
+                "Saved Mirror settings could not be read. Saving a replacement will "
+                "replace the unreadable setting."
+            )
+        dialog = MirrorResolutionSettingsDialog(
+            maximum, self._window, load_error=load_error,
+        )
+        self._settings_dialog = dialog
+        dialog.save_requested.connect(
+            lambda value, current=dialog: self._save_settings(current, value)
+        )
+        dialog.finished.connect(
+            lambda _result, current=dialog: self._settings_dialog_finished(current)
+        )
+        dialog.open()
+
+    def _save_settings(
+        self, dialog: MirrorResolutionSettingsDialog, maximum: Size | None,
+    ) -> None:
+        if self._settings_dialog is not dialog or self._disposed:
+            return
+        try:
+            settings = ApplicationSettings(mirror_max_resolution=maximum)
+        except (TypeError, ValueError):
+            dialog.show_error("Enter even width and height values from 2 to 16384 pixels.")
+            return
+        store = self._settings_store
+        if store is None:
+            dialog.show_error("Application settings are unavailable.")
+            return
+        try:
+            result = store.save(settings)
+        except Exception:  # noqa: BLE001 - do not expose filesystem details
+            dialog.show_error("Could not save application settings.")
+            return
+        if not isinstance(result, Ok):
+            message = (
+                result.error.message if isinstance(result, Err)
+                else "Could not save application settings."
+            )
+            dialog.show_error(message)
+            return
+        dialog.accept()
+        self._window.show_mirror_settings_saved(maximum)
+
+    def _settings_dialog_finished(self, dialog: MirrorResolutionSettingsDialog) -> None:
+        if self._settings_dialog is dialog:
+            self._settings_dialog = None
 
     def _on_mute_requested(self, muted: bool) -> None:
         if self._shutting_down or self._disposed:

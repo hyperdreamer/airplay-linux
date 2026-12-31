@@ -31,7 +31,9 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QSlider,
+    QSpinBox,
     QSplitter,
     QTableView,
     QToolButton,
@@ -1140,6 +1142,68 @@ def test_notice_and_error_labels_render_the_projection_and_hide_when_empty(qtbot
     assert notice.text() == "Retained output is still owned."
     assert error.isVisibleTo(window)
     assert error.text() == failure.message
+
+
+def test_mirror_resolution_settings_dialog_saves_automatic_and_validates_size(qtbot):
+    from airplay_linux.ui.dialogs import MirrorResolutionSettingsDialog
+
+    dialog = MirrorResolutionSettingsDialog(HD)
+    qtbot.addWidget(dialog)
+    saved = []
+    dialog.save_requested.connect(saved.append)
+
+    assert dialog.findChild(QSpinBox, "maximumWidthSpinBox").value() == 1920
+    assert dialog.findChild(QSpinBox, "maximumWidthSpinBox").suffix() == " px"
+    assert dialog.findChild(QSpinBox, "maximumHeightSpinBox").value() == 1080
+    assert dialog.findChild(QSpinBox, "maximumHeightSpinBox").suffix() == " px"
+    dialog.findChild(QRadioButton, "automaticResolutionRadio").click()
+    dialog.findChild(QPushButton, "saveSettingsButton").click()
+    assert saved == [None]
+
+    custom = MirrorResolutionSettingsDialog(None)
+    qtbot.addWidget(custom)
+    custom_saved = []
+    custom.save_requested.connect(custom_saved.append)
+    custom.findChild(QRadioButton, "customResolutionRadio").click()
+    custom.findChild(QSpinBox, "maximumWidthSpinBox").setValue(2560)
+    custom.findChild(QSpinBox, "maximumHeightSpinBox").setValue(1440)
+    custom.findChild(QPushButton, "saveSettingsButton").click()
+    assert custom_saved == [Size(width=2560, height=1440)]
+
+    invalid = MirrorResolutionSettingsDialog(None)
+    qtbot.addWidget(invalid)
+    invalid_saved = []
+    invalid.save_requested.connect(invalid_saved.append)
+    invalid.findChild(QRadioButton, "customResolutionRadio").click()
+    invalid.findChild(QSpinBox, "maximumWidthSpinBox").setValue(1921)
+    invalid.show()
+    invalid.findChild(QPushButton, "saveSettingsButton").click()
+
+    error = invalid.findChild(QLabel, "settingsErrorLabel")
+    assert invalid_saved == []
+    assert invalid.isVisible()
+    assert error.isVisible()
+    assert "even" in error.text()
+
+
+def test_settings_button_and_restart_notice_are_application_level(qtbot):
+    from airplay_linux.ui.window import MainWindow
+
+    window = MainWindow()
+    qtbot.addWidget(window)
+    requested = []
+    window.settings_requested.connect(lambda: requested.append(True))
+    window.set_settings_enabled(True)
+
+    window.findChild(QPushButton, "settingsButton").click()
+    window.show_mirror_settings_saved(HD)
+    window.render_selected(pane())
+
+    assert requested == [True]
+    notice = window.findChild(QLabel, "mirrorSettingsNotice")
+    assert notice.isVisibleTo(window)
+    assert "1920 × 1080" in notice.text()
+    assert "restart" in notice.text().lower()
 
 
 def test_summary_reports_counts_and_environment(qtbot) -> None:

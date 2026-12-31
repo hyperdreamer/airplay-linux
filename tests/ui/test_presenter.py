@@ -32,7 +32,7 @@ from uuid import UUID
 
 import pytest
 from PySide6.QtCore import QItemSelectionModel, Qt
-from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QWidget
 
 from airplay_linux.diagnostics import ActivityLog, diagnostic, safe_activity
 from airplay_linux.domain.identity import ReceiverId, ReceiverTarget
@@ -107,6 +107,7 @@ from airplay_linux.domain.resources import (
     TrustState,
     VolumeLevel,
 )
+from airplay_linux.storage import AtomicFiles, JsonApplicationSettingsStore
 from airplay_linux.testing.adapters import (
     Deferred,
     FakeCapture,
@@ -343,7 +344,11 @@ class FakeScreenCast:
 class PresenterRig:
     """A real dashboard wired to deterministic ports and preprogrammed dialogs."""
 
-    def __init__(self, screencast: Any | None = None) -> None:
+    def __init__(
+        self,
+        screencast: Any | None = None,
+        settings_store: JsonApplicationSettingsStore | None = None,
+    ) -> None:
         self.window = MainWindow()
         self.manager = FakeManager()
         self.discovery = FakeDiscovery()
@@ -352,6 +357,7 @@ class PresenterRig:
         self.ownerships = MemoryOwnershipStore()
         self.activity = ActivityLog()
         self.dialogs = FakeDialogs()
+        self.settings_store = settings_store
         self.screencast = screencast if screencast is not None else FakeScreenCast()
         if isinstance(self.screencast, FakeScreenCast) and self.screencast.commands is None:
             # Sample the manager's journal from inside the clear, so a test can
@@ -377,6 +383,7 @@ class PresenterRig:
             request_shutdown=self._request_shutdown,
             refresh_capabilities=self._refresh_capabilities,
             screencast=self.screencast,
+            settings_store=self.settings_store,
         )
         self._started = False
 
@@ -490,9 +497,10 @@ class PresenterRig:
 
 
 @pytest.fixture
-async def rig(qtbot: Any) -> Any:
+async def rig(qtbot: Any, tmp_path: Path) -> Any:
     """A started dashboard rig, torn down without leaking pending tasks."""
-    prepared = PresenterRig()
+    settings_store = JsonApplicationSettingsStore(AtomicFiles(tmp_path / "settings"))
+    prepared = PresenterRig(settings_store=settings_store)
     qtbot.addWidget(prepared.window)
     try:
         yield prepared
@@ -555,6 +563,37 @@ async def test_start_renders_the_receiver_union_and_subscribes_to_every_source(
     # Every rendered selection loads the host monitor list; the boot order may
     # visit an offline saved record before the discovered receiver.
     assert prepared.capture.journal.names().count("capture.list_physical") >= 1
+
+
+async def test_settings_save_failure_keeps_dialog_open_then_success_shows_restart_notice(
+    rig: PresenterRig,
+) -> None:
+    await started(rig)
+    settings_button = rig.window.findChild(QPushButton, "settingsButton")
+    assert settings_button.isEnabled()
+    settings_button.click()
+    await rig.settle()
+
+    dialog = rig.presenter._settings_dialog
+    assert dialog is not None
+    original_save = rig.settings_store.save
+    rig.settings_store.save = lambda _settings: Err(
+        error=diagnostic(ErrorCode.persistence_failed),
+    )
+    dialog.save_requested.emit(HD)
+
+    error = dialog.findChild(QLabel, "settingsErrorLabel")
+    assert dialog.isVisible()
+    assert error.isVisible()
+
+    rig.settings_store.save = original_save
+    dialog.save_requested.emit(HD)
+    saved = rig.settings_store.load()
+    assert isinstance(saved, Ok)
+    assert saved.value.mirror_max_resolution == HD
+    assert rig.window.findChild(
+        QLabel, "mirrorSettingsNotice",
+    ).isVisibleTo(rig.window)
 
 
 async def test_activity_strip_renders_only_the_safe_log(rig: PresenterRig) -> None:
