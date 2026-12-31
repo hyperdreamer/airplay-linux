@@ -17,6 +17,12 @@ from .atomic import (
     StorageError,
     state_root,
 )
+from .application_settings import (
+    APPLICATION_SETTINGS_NAME,
+    APPLICATION_SETTINGS_VERSION,
+    ApplicationSettings,
+    JsonApplicationSettingsStore,
+)
 from .codecs import (
     encode_daemon_reservation, decode_daemon_reservation,
     encode_launch_receipt, decode_launch_receipt,
@@ -65,10 +71,14 @@ __all__ = [
     "encode_supervisor_release_intent", "decode_supervisor_release_intent",
     "encode_authority_owner", "decode_authority_owner", "encode_probe_verdict", "decode_probe_verdict",
     "AtomicFiles",
+    "APPLICATION_SETTINGS_NAME",
+    "APPLICATION_SETTINGS_VERSION",
+    "ApplicationSettings",
     "CREDENTIAL_REFERENCE_CONFLICT",
     "DAEMON_DIRECTORY",
     "DAEMON_SCHEMA",
     "DESIRED_STATES",
+    "JsonApplicationSettingsStore",
     "JsonDaemonStore",
     "JsonOwnershipStore",
     "JsonReceiverStore",
